@@ -1,0 +1,63 @@
+{
+  "meta": {
+    "title": "Everything Claude Needs board",
+    "project": "everything-claude-needs",
+    "goal": "Audited fork of affaan-m/ECC: only the React rule pack was taken. Rows here track the AI 3.0 overlay and the fork's own upkeep.",
+    "phases": {
+      "A": {
+        "label": "AI 3.0 overlay",
+        "why": "Routing and records only: AGENTS.md router, MAP.md, ops, docs and the board. Upstream plugin content stays unchanged.",
+        "needs": []
+      },
+      "B": {
+        "label": "Fork upkeep",
+        "why": "Keeping the fork's one adopted pack and its guard files current.",
+        "needs": []
+      }
+    },
+    "phase_order": ["A", "B"],
+    "phase_gates": []
+  },
+  "items": [
+    {
+      "id": "ecn/1",
+      "title": "Lay the AI 3.0 overlay and MAP.md",
+      "status": "wip",
+      "phase": "A",
+      "who": "dev orchestrator dec 3rd",
+      "acceptance": "tools/repo.py check --offline --json has no exit-1 rule; tools/map-gen.py --check exits 0; the draft PR dev/ai3-ecn is open against gitlikenaruto/Everything-Claude-Needs main.",
+      "evidence": "Draft PR from branch dev/ai3-ecn; commit message names the overlay.",
+      "needs": []
+    },
+    {
+      "id": "ecn/2",
+      "title": "Restore upstream AGENTS.md and CLAUDE.md at the owner console (MAP.md-only ruling)",
+      "status": "open",
+      "phase": "A",
+      "who": "owner console",
+      "acceptance": "git checkout origin/main -- AGENTS.md CLAUDE.md run in the ai3-ecn worktree and committed; node scripts/ci/catalog.js --text exits 0 again.",
+      "evidence": "Ruling dev orchestrator dec 3rd with ttn ai3 11: ECN is MAP.md-only. Until the restore, catalog.js fails with 'AGENTS.md is missing the catalog summary line'. ops/project.json carries the vendored key, which awaits ttn ai3 11's checker support.",
+      "needs": ["ecn/1"]
+    },
+    {
+      "id": "ecn/3",
+      "title": "Bind the operator page URL for docs/owner.md",
+      "status": "open",
+      "phase": "A",
+      "who": null,
+      "acceptance": "TTN's registry holds record_routes.operator for everything-claude-needs and docs/owner.md carries it in the generated one-link form.",
+      "evidence": "docs/owner.md still holds the not-registered placeholder URL.",
+      "needs": ["ecn/1"]
+    },
+    {
+      "id": "ecn/4",
+      "title": "Keep the React rule pack current with upstream",
+      "status": "open",
+      "phase": "B",
+      "who": null,
+      "acceptance": "The React rule pack (rules/react/ with skills/react-patterns, skills/react-testing and skills/react-performance) matches the audited upstream revision.",
+      "evidence": "",
+      "needs": []
+    }
+  ]
+}
