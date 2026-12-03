@@ -170,3 +170,8 @@ ecc2/target/
 assets/images/security/badrudi-exploit.mp4
 
 .aider*
+/.claude/worktrees/
+/.claude-ttn/worktrees/
+secrets/
+/.ops-local/
+codex-tasks-private/

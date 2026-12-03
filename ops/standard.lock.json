@@ -1,0 +1,14 @@
+{
+  "digests": {
+    "AGENTS.md": "d4f32b9c3dfdfc3475d233877b0d6425225e7f21752e4b9a2942745164cf3966",
+    "CLAUDE.md": "336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49",
+    "GEMINI.md": "42fbbc9d55ee0d149c90e4bf93abe8b7278a5482b232be6f5bfc59cc0465e694",
+    "ops/standard/BASELINE.md": "45a6d2ed1b0a8f5ef1780c21068ff006a2c635506e62df21c3e66f2b7189fc2e"
+  },
+  "project_id": "everything-claude-needs",
+  "renderer_revision": "ai3-render-1",
+  "schema_version": "ai3-lock-1",
+  "source_commit": "f936d008c7e14509b8da47fa7b6caec4e8af920d",
+  "source_path": "contract/home-claude-CLAUDE.md",
+  "source_sha256": "70bf68dd8929edb643f7c66e6b35d890ebc00310afd8d15a5ee2546399060014"
+}

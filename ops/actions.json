@@ -1,0 +1,64 @@
+{
+  "actions": [
+    {
+      "id": "verify",
+      "summary": "the project's own test command (node test suite)",
+      "owner": "project-maintainer",
+      "scope": "repo",
+      "prerequisites": [
+        "node"
+      ],
+      "cwd": ".",
+      "command": [
+        "node"
+      ],
+      "arguments": [
+        "tests/run-all.js"
+      ],
+      "effects": "local test run; reads the checkout, writes nothing outside it",
+      "success_check": "exit code 0"
+    },
+    {
+      "id": "verify-python",
+      "summary": "the project's Python test command (tests/test_*.py)",
+      "owner": "project-maintainer",
+      "scope": "repo",
+      "prerequisites": [
+        "python3"
+      ],
+      "cwd": ".",
+      "command": [
+        "python"
+      ],
+      "arguments": [
+        "-m",
+        "pytest",
+        "tests/test_*.py",
+        "-m",
+        "not integration"
+      ],
+      "effects": "local test run; reads the checkout, writes nothing outside it",
+      "success_check": "exit code 0"
+    },
+    {
+      "id": "check",
+      "summary": "Check the overlay, instructions and records offline",
+      "owner": "project-maintainer",
+      "scope": "repo",
+      "prerequisites": [
+        "python3"
+      ],
+      "cwd": ".",
+      "command": [
+        "python"
+      ],
+      "arguments": [
+        "tools/repo.py",
+        "check",
+        "--offline"
+      ],
+      "effects": "read only",
+      "success_check": "exit code 0"
+    }
+  ]
+}
