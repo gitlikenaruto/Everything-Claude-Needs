@@ -24,16 +24,18 @@ Regenerate: `python tools/map-gen.py --repo . --write`. Check: `--check` (exit 0
 
 | Go here for | Path | Check |
 | --- | --- | --- |
-| Run or verify (node test suite, the registered verify action) | `tests/run-all.js` | verified (exists) |
+| Run the tests: node tests/run-all.js from the repo root (registered action verify) | `tests/run-all.js` | verified (exists) |
+| Project identity, purpose and the vendored-upstream declaration | `ops/project.json` | verified (exists) |
+| Overlay docs index (read after this map) | `docs/index.md` | verified (exists) |
 | Check the overlay offline (repo.py check) | `tools/repo.py` | verified (exists) |
 | The board (authored rows: board/board.json, page: board/board.html) | `board/board.json` | verified (exists) |
 | The open PR line: read it live with gh pr list --repo gitlikenaruto/Everything-Claude-Needs (branch dev/ai3-ecn) | `ops/project.json` | verified (exists) |
 | Handoffs: this fork keeps none in-repo; resolve with py -3 tools/repo.py where handoff (TTN holds them) | `docs/records.md` | verified (exists) |
 | Records and owner words: owner words and ledgers live in TTN (T/owner, T/ledger); the route is the records guide | `docs/records.md` | verified (exists) |
-| The former upstream AGENTS.md and CLAUDE.md, byte for byte (prompt defense baseline, test commands, skills table) | `ops/local-instructions.md` | verified (exists) |
+| Reference copy of upstream AGENTS.md and CLAUDE.md (prompt defense baseline, test commands, skills table); the live ones stay at the root | `ops/local-instructions.md` | verified (exists) |
 | How the replaced entry files map line by line | `docs/rules/claude-migration.md` | verified (exists) |
 | The React rule pack, the one pack this fork adopted | `rules/react` | verified (exists) |
-| Top task 1: decide root AGENTS.md versus upstream scripts/ci/catalog.js (board row ecn/2) | `board/board.json` | verified (exists) |
+| Top task 1: restore upstream AGENTS.md and CLAUDE.md at the owner console; MAP.md-only ruling (board row ecn/2) | `board/board.json` | verified (exists) |
 | Top task 2: bind the operator page URL for docs/owner.md (board row ecn/3) | `docs/owner.md` | verified (exists) |
 | Top task 3: keep the React rule pack current with upstream (board row ecn/4) | `rules/react` | verified (exists) |
 | Install manifests and the installer entry point | `manifests` | verified (exists) |

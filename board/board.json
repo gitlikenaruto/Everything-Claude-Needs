@@ -31,12 +31,12 @@
     },
     {
       "id": "ecn/2",
-      "title": "Decide root AGENTS.md versus upstream scripts/ci/catalog.js",
+      "title": "Restore upstream AGENTS.md and CLAUDE.md at the owner console (MAP.md-only ruling)",
       "status": "open",
       "phase": "A",
-      "who": null,
-      "acceptance": "A ruling that keeps both the AI 3.0 router AGENTS.md and the fork's CI catalog check green, or drops one; the PR is not readied before it.",
-      "evidence": "node scripts/ci/catalog.js --text fails with 'AGENTS.md is missing the catalog summary line' once the router replaces upstream's AGENTS.md; the upstream text is kept verbatim in ops/local-instructions.md.",
+      "who": "owner console",
+      "acceptance": "git checkout origin/main -- AGENTS.md CLAUDE.md run in the ai3-ecn worktree and committed; node scripts/ci/catalog.js --text exits 0 again.",
+      "evidence": "Ruling dev orchestrator dec 3rd with ttn ai3 11: ECN is MAP.md-only. Until the restore, catalog.js fails with 'AGENTS.md is missing the catalog summary line'. ops/project.json carries the vendored key, which awaits ttn ai3 11's checker support.",
       "needs": ["ecn/1"]
     },
     {

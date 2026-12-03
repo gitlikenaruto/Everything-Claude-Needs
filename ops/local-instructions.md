@@ -3,8 +3,8 @@
 Project ID `everything-claude-needs`. This file holds repo-specific guidance that every new session should read. The shared
 baseline is `ops/standard/BASELINE.md`; do not copy it here.
 
-Exception (owner: dev orchestrator; scope: root AGENTS.md; reason: this fork keeps upstream's own entry files verbatim below, and upstream's scripts/ci/catalog.js
-reads its catalog counts from root AGENTS.md, now the AI 3.0 router, so that check fails until board row ecn/2 is ruled; removal: that ruling).
+Exception (owner: dev orchestrator; scope: root AGENTS.md and CLAUDE.md; ruling: MAP.md only): upstream's own AGENTS.md and CLAUDE.md remain live at the root (shipped plugin payload,
+read by scripts/ci/catalog.js); the copies below are a reference, and the router is restored away by the owner-console checkout in PR #3. Removal: ecn/2 closed.
 An exception may not relax the owner-acceptance cases or the client-shipment and external-send boundary.
 
 ## Migrated from AGENTS.md (original 172 lines, byte-verbatim)

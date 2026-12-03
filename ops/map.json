@@ -1,8 +1,16 @@
 {
  "go_here": [
   [
-   "Run or verify (node test suite, the registered verify action)",
+   "Run the tests: node tests/run-all.js from the repo root (registered action verify)",
    "tests/run-all.js"
+  ],
+  [
+   "Project identity, purpose and the vendored-upstream declaration",
+   "ops/project.json"
+  ],
+  [
+   "Overlay docs index (read after this map)",
+   "docs/index.md"
   ],
   [
    "Check the overlay offline (repo.py check)",
@@ -25,7 +33,7 @@
    "docs/records.md"
   ],
   [
-   "The former upstream AGENTS.md and CLAUDE.md, byte for byte (prompt defense baseline, test commands, skills table)",
+   "Reference copy of upstream AGENTS.md and CLAUDE.md (prompt defense baseline, test commands, skills table); the live ones stay at the root",
    "ops/local-instructions.md"
   ],
   [
@@ -37,7 +45,7 @@
    "rules/react"
   ],
   [
-   "Top task 1: decide root AGENTS.md versus upstream scripts/ci/catalog.js (board row ecn/2)",
+   "Top task 1: restore upstream AGENTS.md and CLAUDE.md at the owner console; MAP.md-only ruling (board row ecn/2)",
    "board/board.json"
   ],
   [
