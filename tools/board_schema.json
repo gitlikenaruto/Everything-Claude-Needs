@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "A4 project board, newly authored rows",
+  "type": "object",
+  "required": ["meta", "items"],
+  "properties": {
+    "meta": {"type": "object"},
+    "items": {"type": "array", "items": {"$ref": "#/$defs/newRow"}}
+  },
+  "$defs": {
+    "newRow": {
+      "type": "object",
+      "required": ["id", "title", "status", "phase", "who", "acceptance", "evidence", "needs"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[^/\\s]+/[^\\s]+$"},
+        "title": {"type": "string", "minLength": 1},
+        "status": {"enum": ["open", "wip", "review", "done", "parked", "dropped"]},
+        "phase": {"type": "string", "minLength": 1},
+        "who": {"type": ["string", "null"], "minLength": 1},
+        "acceptance": {"type": "string"},
+        "evidence": {"type": "string"},
+        "needs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "extra": {"type": "object", "additionalProperties": true},
+        "owner_input_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "owner_words": false,
+        "pri": {},
+        "effort": {},
+        "repos": {},
+        "refs": {},
+        "notes": {},
+        "started": {},
+        "closed": {},
+        "completion": {},
+        "blocked_by_ext": {},
+        "park_reason": {},
+        "same_as": {"type": "array", "maxItems": 1, "items": {"type": "string", "minLength": 1}},
+        "owner_actions": {}
+      },
+      "$comment": "Legacy owner_words and other imported values remain at their original paths. New rows use owner_input_ids. Phase membership, identity and closure proof also need board-level checks.",
+      "additionalProperties": true
+    }
+  }
+}

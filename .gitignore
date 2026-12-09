@@ -175,3 +175,4 @@ assets/images/security/badrudi-exploit.mp4
 secrets/
 /.ops-local/
 codex-tasks-private/
+/ledger/
