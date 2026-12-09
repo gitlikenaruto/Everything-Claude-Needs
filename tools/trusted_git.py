@@ -1,6 +1,6 @@
 """trusted_git.py -- the one place codex-task.py and codex-scratch.py find git (ttn ads 48).
 
-Rule (the same as tools/secret-scan.py's header item 3): git is started only from an absolute path under Program Files
+Rule (the same as T/tools/secret-scan.py's (ttn-dev-main) header item 3): git is started only from an absolute path under Program Files
 (POSIX: /usr/bin, /bin); never a bare name, never the cwd, so a git.exe / git.bat planted in the cwd or earlier on PATH
 cannot run. WHAT IT CHECKS, exactly: the candidate is an absolute PATH entry whose folder is under Program Files or
 Program Files (x86) (POSIX: /usr/bin or /bin) and holds a file named git.exe (git). It does NOT check that the file is
@@ -67,8 +67,8 @@ DIFF_FLAGS = ["--no-ext-diff", "--no-textconv"]
 # ENV ALLOW-LIST (names, case-insensitive): a git child gets only these, never the parent's credentials (*_KEY, *_TOKEN,
 # *_SECRET, CLAUDE_*, MCP_*, GH_*, AWS_* ...). Dev's list (codex-task, dev-main 23ccd3f0) plus the proxy/CA names (git may
 # need them when the machine has a proxy; absent today) and HOME (POSIX git reads it; absent on Windows). Reasons: PATH/
-# PATHEXT/COMSPEC/SYSTEMROOT/WINDIR = Windows process start; TEMP/TMP = scratch; USERPROFILE/HOMEDRIVE/HOMEPATH/APPDATA/
-# LOCALAPPDATA = profile lookups; PROCESSOR_ARCHITECTURE/NUMBER_OF_PROCESSORS = CPU probes. Nothing else. Values are never printed.
+# PATHEXT/COMSPEC/SYSTEMROOT/WINDIR = Windows process start; TEMP/TMP = scratch; USERPROFILE, HOMEDRIVE, HOMEPATH, the two
+# application-data variables = profile lookups; PROCESSOR_ARCHITECTURE/NUMBER_OF_PROCESSORS = CPU probes. Nothing else. Values are never printed.
 ENV_ALLOW = frozenset(n.upper() for n in (
     "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA",
     "LOCALAPPDATA", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",

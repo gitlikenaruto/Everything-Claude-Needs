@@ -1,3 +1,3 @@
 # Operator
 
-[Published operator page](https://example.invalid/operator-page-not-registered)
+[Published operator page](https://claude.ai/artifact/9wnwYPgzGXKiqP5rkNo2b1)
