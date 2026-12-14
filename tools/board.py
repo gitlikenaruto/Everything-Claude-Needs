@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 from html import escape, unescape
 from html.parser import HTMLParser
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -325,7 +326,8 @@ def validate(doc, *, importing=False, previous=None):
         require(string_list(order) and len(order) == len(phases) and set(order) == set(phases),
                 "phase_order must list the declared phases once")
     order = meta.get("key_order", [])
-    require(string_list(order) and len(set(order)) == len(order), "invalid meta.key_order")
+    require(string_list(order) and len(set(order)) == len(order)
+            and all(re.fullmatch(r"[a-z_]{1,32}", key) for key in order), "invalid meta.key_order")
     gates = meta.get("phase_gates", [])
     require(isinstance(gates, list) and all(string_list(g) and len(g) == 2
             and all(p in phases for p in g) for g in gates), "invalid phase_gates or undeclared phase")
@@ -1067,15 +1069,46 @@ def parse_pr(pr):
     return data
 
 
+# distributed tool-set fallback (row f/SIZE-RULE-ONE-SOURCE): used only when merge-gate.py is not beside this file
+FALLBACK_LINE = (100, 150, 75_000)  # files, commits, lines: the owner's numbers
+FALLBACK_NOTICE = (90, 140, 70_000)  # files, commits, lines: the notice
+
+
+def _size_spec():
+    """(files, commits, lines, notice files, notice commits, notice lines) from rules/size-lines.json through merge-gate's one validator, by file path,
+    ONLY when tools/size_lines.py (or merge-gate.py) sits beside this file; a present but invalid rules file then raises SizeLinesInvalid (D-187: refuse).
+    Beside neither (a distributed tool-set copy) the named fallback above is used. No sys.path change."""
+    here = Path(__file__).resolve().parent
+    for fname, call in (("size_lines.py", lambda m: m.spec()), ("merge-gate.py", lambda m: m.load_size_spec(m.SIZE_LINES_FILE))):
+        if (here / fname).is_file():
+            spec = importlib.util.spec_from_file_location("size_source_" + fname[:-3].replace("-", "_"), here / fname)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return call(mod)
+    return FALLBACK_LINE + FALLBACK_NOTICE
+
+
+_NOTICE = None
+
+
+def _size_notice():
+    """(files, commits, lines) of the size notice (row f/SIZE-RULE-ONE-SOURCE), read once per process through _size_spec."""
+    global _NOTICE
+    if _NOTICE is None:
+        _NOTICE = _size_spec()[3:]
+    return _NOTICE
+
+
 def frozen(data):
-    """At the size notice (90 files, 140 commits or 70,000 changed lines) a PR takes no new work."""
-    return (data["changed_files"] >= 90 or data["commits"] >= 140
-            or data["additions"] + data["deletions"] >= 70000)
+    """At the size notice (rules/size-lines.json: files, commits or changed lines) a PR takes no new work."""
+    files, commits, lines = _size_notice()
+    return (data["changed_files"] >= files or data["commits"] >= commits
+            or data["additions"] + data["deletions"] >= lines)
 
 
 def observed_pr(sample, line=None):
     """A complete, dated host observation. With several open PRs: the one on the registered working line, else the
-    highest-numbered that is not frozen (90 files, 140 commits or 70,000 changed lines); no open PR has no head."""
+    highest-numbered that is not frozen (at the size notice, rules/size-lines.json); no open PR has no head."""
     if not isinstance(sample, dict) or not dated(sample.get("observed_at")):
         return None, "no dated PR observation"
     pulls = sample.get("pull_requests")
@@ -1089,7 +1122,9 @@ def observed_pr(sample, line=None):
     if not pool:
         return None, "no open PR on the working line and every other open PR is at the size notice"
     chosen = max(pool, key=lambda d: d["number"])
-    return dict(chosen, observed_at=sample["observed_at"], state="snapshot"), None
+    # A repo that answers 404 (the snapshot tool's "gone" marker) keeps its last known rows, labelled as such.
+    state = sample["gone"] if sample.get("gone") in ("gone or no access (404)", "no access (404)") else "snapshot"
+    return dict(chosen, observed_at=sample["observed_at"], state=state), None
 
 
 def pr_url_matches(remote, observation):
@@ -1535,7 +1570,13 @@ def smoke():
     """A quick in-process smoke check: `board.py --selftest`, for CI runners that call every tool."""
     ok = canonical({"b": 1, "a": [1]}) == canonical({"a": [1], "b": 1}) and callable(generate) and callable(main)
     print(("ok   " if ok else "FAIL ") + "canonical form and entry points")
-    return 0 if ok else 1
+    try:  # a must-fail case: a duplicate JSON member is refused, never silently merged
+        parse_json('{"a":1,"a":2}')
+        refused = False
+    except ValueError:
+        refused = True
+    print(("ok   " if refused else "FAIL ") + "duplicate JSON member refused")
+    return 0 if ok and refused else 1
 
 
 def main(argv=None):

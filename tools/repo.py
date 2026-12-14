@@ -82,6 +82,18 @@ STANDARD_DOC = "/".join(("docs", "ai3", "standard", "AI3-STANDARD.md"))  # T/doc
 PUT_LIVE_RECEIPTS = "/".join(("ledger", "put-live")) + "/"  # T/ledger/put-live/
 MIGRATION = "docs/rules/claude-migration.md"
 RECORDS = "/".join(("ledger", "codex-tasks")) + "/"  # T/ledger/codex-tasks/
+RECORD_DATE = re.compile(r"(?:19|20)[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])")  # a date-named level under RECORDS (ai3/C22)
+
+
+def is_record_date(name):
+    """True for a real calendar date folder name: the pattern, then strptime (it refuses 2026-02-31 and 2026-04-31)."""
+    if not RECORD_DATE.fullmatch(name):
+        return False
+    try:
+        datetime.strptime(name, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
 RECORDS_GUIDE = "docs/records.md"
 ACCEPTANCE = "docs/acceptance/index.md"
 CASES = "docs/acceptance/cases/"
@@ -777,7 +789,25 @@ CODE_RUN = re.compile(r"`+")
 ESCAPABLE = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}\x7e"
 
 
-MATH_SPAN = re.compile(r"\$(?!\s)(?:[^\n]*\n)*?[^\n]*?(?<!\s)\$(?!\d)")
+MATH_SPACE = re.compile(r"\s")
+MATH_DIGIT = re.compile(r"\d")
+
+
+def math_span(text):
+    """True when `text` holds a `$..$` math span: an opening `$` not followed by whitespace and, after it, a closing
+    `$` not preceded by whitespace and not followed by a digit. One linear pass: only the first possible opener matters
+    (any later opener has fewer closers after it)."""
+    opener = text.find("$")
+    while opener != -1 and opener + 1 < len(text) and MATH_SPACE.match(text, opener + 1):
+        opener = text.find("$", opener + 1)
+    if opener == -1:
+        return False
+    closer = text.find("$", opener + 1)
+    while closer != -1:
+        if not MATH_SPACE.match(text, closer - 1) and not MATH_DIGIT.match(text, closer + 1):
+            return True
+        closer = text.find("$", closer + 1)
+    return False
 
 
 class Unmodelled(Exception):
@@ -802,6 +832,7 @@ class Reading:
         self.anchors = []        # (kind "id" or "slug", value, line)
         self.tables = []         # one list of rows (lists of cell texts) per closed table
         self.visible_text = []   # source lines of closed paragraphs, headings, list items and table rows
+        self.visible_at = []     # the source line number each visible_text entry starts at (blank lines count)
         self.stop = None         # None, or (line, class)
         self.complete = False
         self.work = 0            # characters inspected: deterministic, linear in the input
@@ -952,7 +983,8 @@ class MarkdownReader:
         masked = re.sub(r"(`+).*?\1|\\.", lambda found: " " * len(found[0]), unit, flags=re.S)
         if re.search(r"^[ \t>]*\$\$", masked, re.M):
             raise Unmodelled("math-block")
-        if MATH_SPAN.search(masked):
+        self.tick(len(masked))  # the scan counts toward the reader's work limit
+        if math_span(masked):
             raise Unmodelled("math-inline")
 
     def stripped(self, unit):
@@ -1148,6 +1180,7 @@ class MarkdownReader:
         shown = self.stripped(text).split("\n")
         shown[0] = prefix + shown[0]
         self.reading.visible_text.extend(shown)
+        self.reading.visible_at.extend(first + offset for offset in range(len(shown)))
 
     def close_table(self):
         table, self.table = self.table, None
@@ -1169,6 +1202,7 @@ class MarkdownReader:
             self.commit_unit(tokens, table["line"])
         self.reading.tables.append(rows)
         self.reading.visible_text.extend("| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |" for row in rows)
+        self.reading.visible_at.extend(table["line"] + offset for offset in range(len(rows)))
 
     def close_blocks(self):
         self.close_paragraph()
@@ -1181,6 +1215,7 @@ class MarkdownReader:
         elif slug:
             self.reading.anchors.append(("slug", slug, self.line))
         self.reading.visible_text.append(raw)
+        self.reading.visible_at.append(self.line)
 
     # -- the line classifier (B1-B10, A1, A2) ----------------------------------------------------------------
     @staticmethod
@@ -1717,6 +1752,8 @@ def pinned_tool_rows(ctx):
     rows = []
     for path in expected:
         digest = pinned[path]
+        if isinstance(digest, str) and digest.startswith("sha256:"):  # the written form; the older bare 64-hex form still reads
+            digest = digest[len("sha256:"):]
         reason = None
         if path not in ctx.index:
             reason = "pinned tool copy is missing from the index"
@@ -1878,7 +1915,8 @@ def agents_routes_to_claude(ctx):
     """True when AGENTS.md names CLAUDE.md in its first 15 prose lines, so a reader of AGENTS.md reaches the CLAUDE.md
     kept by design (the route condition of the TTN orchestrator ruling, 2026-12-03, now one S02 check of its own)."""
     try:
-        head = "\n".join(read_cached(ctx.text("AGENTS.md")).visible_text[:15])
+        reading = read_cached(ctx.text("AGENTS.md"))
+        head = "\n".join(text for text, at in zip(reading.visible_text, reading.visible_at) if at <= 15)
     except Unavailable:
         return False
     return re.search(r"(?<![\w/.-])CLAUDE\.md\b", head) is not None
@@ -2359,10 +2397,12 @@ def check_s03(check):
         agents = check.ctx.text("AGENTS.md")
     except Unavailable:
         agents = ""  # a missing or unreadable file is reported by the rules that need it
-    pending = re.search(r"(?m)^- Board source: pending \(([^)\r\n]+)\)\.",
-                        "\n".join(read_cached(agents).visible_text))
+    reading = read_cached(agents)
+    pending = re.search(r"(?m)^- Board source: pending \(([^)\r\n]+)\)\.", "\n".join(reading.visible_text))
     if pending:  # the registry names no board yet: a named UNKNOWN, never a pass and never a failure
         check.unknown("named: board pending (" + pending[1] + ")", "AGENTS.md")
+    elif not reading.complete:  # no negative claim from a partial reading: the stop is this rule's own UNKNOWN
+        check.unknown(stop_text(reading), "AGENTS.md")
     index = check.read("docs/index.md")
     if index is not None:
         anchors = {}
@@ -2416,7 +2456,9 @@ def check_record_pair(check, job, files, spelling=RECORDS):
     task = RECORDS + job + "/task.json"
     brief = RECORDS + job + "/brief.md"
     if task not in files:
-        listed = getattr(check, "history", {}).get(("S04", RECORDS + job))
+        history = getattr(check, "history", {})
+        # A legacy-history entry names the job folder or, for a job under a date level, the DATE folder (ai3/C22).
+        listed = history.get(("S04", RECORDS + job)) or (history.get(("S04", RECORDS + job.split("/", 1)[0])) if "/" in job else None)
         if listed:  # a named legacy-history entry: a warning that names the list, never a pass
             check.emit("warn", "recording status is unavailable without a task or independent receipt" + history_note(listed), task)
             return
@@ -2426,7 +2468,7 @@ def check_record_pair(check, job, files, spelling=RECORDS):
     data = check.read(spelling + task[len(RECORDS):], "json")
     if data is None:
         return
-    if data.get("job_id", job) != job:
+    if data.get("job_id", job.rsplit("/", 1)[-1]) != job.rsplit("/", 1)[-1]:  # a job under a date level names itself by its folder
         check.fail("indexed task ID disagrees with its canonical directory", task)
     status = data.get("status")
     if status in ("recorded", "published"):
@@ -2633,7 +2675,11 @@ def check_s04(check):
             if not path.startswith(RECORDS):
                 check.fail("record path spells the canonical prefix with non-canonical case", path)
             tail = path[len(RECORDS):].split("/")
-            if len(tail) > 1:
+            if len(tail) > 2 and is_record_date(tail[0]):
+                # ai3/C22: a date level (dev-main's ledger/codex-tasks/<date>/<job>/) is not a job; each job folder under it
+                # is judged by the rule a top-level job gets. Direct files in a date folder keep it a job of its own.
+                records[path[:len(RECORDS)], tail[0] + "/" + tail[1]].add(RECORDS + path[len(RECORDS):])
+            elif len(tail) > 1:
                 records[path[:len(RECORDS)], tail[0]].add(RECORDS + path[len(RECORDS):])
     if kept:
         check.emit("info", f"{kept} ledger/ history files from before cutover {cutover}, kept per OI-20261203-dec2-31", "ledger/")
@@ -3254,7 +3300,7 @@ def scan_record(raw, allow=None):
     return client_data_reasons(text, allow)
 
 
-SCANNER_DIGEST = "24789b24ad1fda90ac2d4cd4bdbe35e181a994c039cb7bcbf9c8c2c943a03288"
+SCANNER_DIGEST = "82e054bc25eca607ac73377120c5cc2c43839cc8f68cf5afc68ac49f4b2d01f6"
 SCANNER_TIMEOUT_SECONDS = 60
 SCANNER_CATEGORIES = frozenset("""
 slack-bot slack-user slack-app jwt supabase-secret supabase-pub anthropic openai github-pat google-api aws-akid

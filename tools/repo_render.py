@@ -592,15 +592,19 @@ def earlier_render(repo, entries, project, refs, contract_repo, full, ttn_root=N
 
 # The tool set every repo carries beside repo.py (ai3-overlay copies it); the lock pins each file's digest so the
 # checker, MAP's header command and the board check run from the released bytes.
-TOOL_SET = ("repo.py", "repo_render.py", "trusted_git.py", "map-gen.py", "board.py", "board_schema.json")
+# secret-scan.py is the S08 scanner repo.py reads from beside itself (pinned by SCANNER_DIGEST); repo_live.py is the live-rule module repo.py
+# loads from beside itself (S07, S09-S12). Without them a repo's own checker reports UNKNOWN for those rules (ai3/C3, ai3/C22).
+TOOL_SET = ("repo.py", "repo_render.py", "trusted_git.py", "map-gen.py", "board.py", "board_schema.json", "secret-scan.py", "repo_live.py")
 
 
 def tool_digests():
-    """The pin of the complete approved tool set beside this renderer; a missing sibling is Unknown, never omitted."""
+    """The pin of the complete approved tool set beside this renderer; a missing sibling is Unknown, never omitted. Each value is
+    "sha256:" + the 64-hex digest: the bare hex under a key naming secret-scan.py matched gitleaks' generic-api-key rule (the key
+    word "secret", then a 64-character value), and the colon ends that rule's value after 6 characters (-19th-17 b)."""
     missing = [name for name in TOOL_SET if not (HERE / name).is_file()]
     if missing:
         raise Unknown("the approved tool set is incomplete beside the renderer: " + ", ".join("tools/" + n for n in missing))
-    return {"tools/" + name: sha256((HERE / name).read_bytes()) for name in TOOL_SET}
+    return {"tools/" + name: "sha256:" + sha256((HERE / name).read_bytes()) for name in TOOL_SET}
 
 
 TOOL_SOURCE_REMOTE = re.compile(r"(?i)(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"

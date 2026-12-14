@@ -6,16 +6,39 @@ Reasons in `observed` are fixed text: never remote text, exception detail, branc
 in evidence fields, which the checker redacts).
 """
 
+import importlib.util
 import json
 import os
+from pathlib import Path
 import posixpath
 import re
 import subprocess
 import time
 from datetime import datetime, timezone
 
-NOTICE = {"files": 90, "commits": 140, "lines": 70000}
-LINE = {"files": 100, "commits": 150, "lines": 75000}
+
+# distributed tool-set fallback (row f/SIZE-RULE-ONE-SOURCE): used only when merge-gate.py is not beside this file
+FALLBACK_LINE = (100, 150, 75_000)  # files, commits, lines: the owner's numbers
+FALLBACK_NOTICE = (90, 140, 70_000)  # files, commits, lines: the notice
+
+
+def _size_spec():
+    """(files, commits, lines, notice files, notice commits, notice lines) from rules/size-lines.json through merge-gate's one validator, by file path,
+    ONLY when tools/size_lines.py (or merge-gate.py) sits beside this file; a present but invalid rules file then raises SizeLinesInvalid (D-187: refuse).
+    Beside neither (a distributed tool-set copy) the named fallback above is used. No sys.path change."""
+    here = Path(__file__).resolve().parent
+    for fname, call in (("size_lines.py", lambda m: m.spec()), ("merge-gate.py", lambda m: m.load_size_spec(m.SIZE_LINES_FILE))):
+        if (here / fname).is_file():
+            spec = importlib.util.spec_from_file_location("size_source_" + fname[:-3].replace("-", "_"), here / fname)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return call(mod)
+    return FALLBACK_LINE + FALLBACK_NOTICE
+
+
+_f, _c, _l, _nf, _nc, _nl = _size_spec()
+LINE = {"files": _f, "commits": _c, "lines": _l}
+NOTICE = {"files": _nf, "commits": _nc, "lines": _nl}
 FROZEN_AT = LINE  # a PR at or past any of these (live size) is frozen: the size line, OI-20261209-dec19-05
 PR_FIELDS = "number,headRefName,headRefOid,isDraft"
 HOST = "github.com"
