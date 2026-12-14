@@ -32,7 +32,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 
+# This file's folder as it was invoked: absolute, never resolved (and no `..` collapsed), so trusted_git_helper's walk
+# over the path sees a tools/ folder (or any folder above it) that is a junction or symlink. A resolved path would have
+# swapped the link for its target before the check could see it.
+HERE = Path(__file__).absolute().parent
 MAP = "MAP.md"
 HAND = "ops/map.json"
 REGISTRY = "ops/registry/projects.json"
@@ -188,7 +193,7 @@ def rule_lines(paths, folders, read, hand):
         for path in sorted(p for p in paths if p.startswith("docs/rules/") and p.count("/") == 2 and p.endswith(".md")):
             add(path, readme_purpose(read(path)) or "unlabelled")
     if "automation/agents" in folders:
-        add("automation/agents", "managed agents and their instructions", True)
+        add("automation/agents", "managed agents and their instructions; the rule home for models, helpers, subagents and reviews is automation/agents/helpers.md", True)
     for path, text in extra:
         add(str(path).rstrip("/"), text, str(path).endswith("/"))
     return lines or ["- (no rule files found)"]
@@ -390,8 +395,59 @@ def selftest():
     return 0 if all(ok for _, ok in checks) else 1
 
 
+GIT_TIMEOUT = 120
+_HELPER = []
+
+
+def trusted_git_helper():
+    """tools/trusted_git.py beside this file, or None. Loaded by repo.py, this module is handed the trusted_git that
+    repo.py's checked loader already loaded (PRELOADED_TRUSTED_GIT; None when it refused the file) and loads nothing.
+    Run on its own (the command line, ai3-overlay.py's child), it applies the same test as that loader (repo.py
+    read_bytes, repo_render.py _load_trusted_git): no symlink or reparse point on any folder of the path or on the file,
+    a regular file with exactly one link, the same file once opened, and exactly the bytes just read are executed.
+    Loaded on the first git call only."""
+    if _HELPER:
+        return _HELPER[0]
+    if "PRELOADED_TRUSTED_GIT" in globals():
+        _HELPER.append(globals()["PRELOADED_TRUSTED_GIT"])
+        return _HELPER[0]
+    path, module = HERE / "trusted_git.py", None
+    try:
+        for part in (*reversed(path.parents), path):  # a linked tools/ (or any folder above it) is refused like a linked file
+            info = os.lstat(part)
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise OSError("path includes a symlink or reparse point")
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            with open(path, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                source = stream.read() if os.path.samestat(info, opened) and opened.st_nlink == 1 else None
+            if source is not None:
+                module = types.ModuleType("map_gen_trusted_git")
+                module.__file__ = str(path)
+                bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+                try:
+                    exec(compile(source, str(path), "exec"), module.__dict__)
+                finally:
+                    sys.dont_write_bytecode = bytecode
+    except (OSError, SyntaxError, ImportError, ValueError):
+        module = None
+    _HELPER.append(module)
+    return module
+
+
 def git(root, *args):
-    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=120)
+    """Git by the trusted absolute path (trusted_git.py: under Program Files, or /usr/bin and /bin), never the bare name,
+    with its allow-list environment: no inherited credentials or GIT_* helpers, no system or global config, no fsmonitor
+    and no hooks. A missing helper or git, a nonzero exit and a timeout are all OSError (main: UNKNOWN, exit 2)."""
+    helper = trusted_git_helper()
+    if helper is None:
+        raise OSError("no trusted git helper: tools/trusted_git.py must be a plain file beside map-gen.py")
+    try:
+        done = helper.run(root, *args, timeout=GIT_TIMEOUT)
+    except helper.NoTrustedGit as exc:
+        raise OSError("no trusted git executable was found") from exc
+    except subprocess.TimeoutExpired:
+        raise OSError(f"git {args[0]} timed out after {GIT_TIMEOUT} s") from None
     if done.returncode != 0:
         raise OSError("git " + args[0] + " failed")
     return done.stdout

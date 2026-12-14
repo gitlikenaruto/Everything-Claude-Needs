@@ -14,24 +14,25 @@ compares the tracked lock with the fresh one (a dry run exits 1 with LOCK-DIFF; 
 pin's own lock); `lock --write` rewrites the lock whatever it held, `render --write` is refused by LOCK-DIFF.
 
 Exit codes (the standard's): 0 rendered and nothing to report, 1 an established violation (a hand-edited, stale or
-absent generated file: DRIFT, STALE, ABSENT), 2 missing evidence (contract, pin, ops/project.json, a managed path that is
+absent generated file or lock: DRIFT, STALE, ABSENT), 2 missing evidence (contract, pin, ops/project.json, a managed path that is
 not a clean regular file, a link or reparse point on a destination: nothing is written) or a project field left
 `unbound` (the files are still rendered into --out and the UNBOUND lines printed, but nothing goes into the repo, even
-with --write). --write measures drift first and refuses (exit 1, nothing written) when any managed file differs; it
+with --write). When both apply, 1 wins: an established violation outranks an unbound field. --write measures drift first and refuses (exit 1, nothing written) when any managed file differs; it
 writes each file through a temp file in the same directory and os.replace. No model calls. Nothing is ever deleted
 by this module (a failed write names its leftover temp file).
 
-Pin (open decision for TTN): the registry is empty at this head, so the pin is verified against the contract repo
-given by --contract-repo: a full commit OID (never a ref name or short SHA), the repo is its own toplevel, the OID is a
-commit object there, and the contract file exists at it. The pin read from the target's own tracked lock gets the
-same checks; it stays self-attested until the registry or a TTN receipt binds an approved line.
+Pin (the F2 rule): the pin is verified against the contract repo given by --contract-repo (never a ref name or short
+SHA): a full commit OID, the repo is its own toplevel (a non-repository path is named), the OID is a commit object there
+that is an ancestor of the contract repo's refs/remotes/origin/main (the approved line), and the contract file exists at
+it. The pin read from the target's own tracked lock (parsed with the same duplicate-key and nonstandard-number refusals)
+gets the same checks.
 """
 
 import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import subprocess
@@ -58,17 +59,44 @@ APPROVED_LINE = "refs/remotes/origin/main"
 REGISTRY = "/".join(("ops", "registry", "projects.json"))  # T/ops/registry/projects.json: owns the released board generator and validator
 REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
-HERE = Path(__file__).resolve().parent
-_spec = importlib.util.spec_from_file_location("repo_render_trusted_git", HERE / "trusted_git.py")
-trusted_git = importlib.util.module_from_spec(_spec)
-_bytecode = sys.dont_write_bytecode
-try:
-    sys.dont_write_bytecode = True
-    _spec.loader.exec_module(trusted_git)
-except (OSError, ImportError, SyntaxError):
-    trusted_git = None
-finally:
-    sys.dont_write_bytecode = _bytecode
+# This file's folder as it was invoked: absolute, never resolved (and no `..` collapsed), so _load_trusted_git's walk
+# over the path sees a tools/ folder, or any folder above it, that is a junction or symlink.
+HERE = Path(__file__).absolute().parent
+
+
+def _load_trusted_git():
+    """trusted_git.py beside this file, or None. The same test as repo.py's checked loader (read_bytes and _load_sibling):
+    no symlink or reparse point anywhere on the path, a regular file with exactly one link, the same file once opened,
+    and exactly the bytes just read are executed. A linked or hard-linked trusted_git.py is never run."""
+    path = HERE / "trusted_git.py"
+    bytecode = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        for part in (*reversed(path.parents), path):
+            info = os.lstat(part)
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE:
+                return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        with open(path, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+                return None
+            source = stream.read()
+        module = type(sys)("repo_render_trusted_git")
+        module.__file__ = str(path)
+        exec(compile(source, str(path), "exec"), module.__dict__)
+        return module
+    except (OSError, ImportError, SyntaxError, ValueError):
+        return None
+    finally:
+        sys.dont_write_bytecode = bytecode
+
+
+# repo.py loads this module through its checked loader and hands over the trusted_git it already loaded (None when it
+# refused the file), so the helper is loaded once; loaded on its own (ai3-overlay.py, a test), this module applies the
+# same test itself. Either way trusted_git.py is never executed through an unchecked import.
+trusted_git = globals()["PRELOADED_TRUSTED_GIT"] if "PRELOADED_TRUSTED_GIT" in globals() else _load_trusted_git()
 
 
 class Unknown(Exception):
@@ -91,24 +119,14 @@ def git_run(root, *args):
     root = Path(root)
     if trusted_git is None or not root.is_absolute() or root == Path(root.anchor):
         raise Unknown("Git needs an absolute directory below the drive root")
-    env = trusted_git.hardened_env()
-    for key in tuple(env):
-        if key.upper() in {"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"}:
-            env.pop(key)
-    dirs = ([r"C:\Program Files\Git\cmd", r"C:\Program Files (x86)\Git\cmd", r"C:\Windows\System32"]
-            if os.name == "nt" else ["/usr/bin", "/bin"])
-    env["PATH"] = os.pathsep.join(dirs)
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="")
-    tool = trusted_git.trusted_git(path_env=env["PATH"])
-    if tool is None:
-        raise Unknown("trusted Git executable is unavailable")
+    if PureWindowsPath(str(root)).drive.startswith("\\\\"):
+        raise Unknown("network-share Git roots are unavailable offline")
     try:
-        done = subprocess.run([tool, "-c", "core.fsmonitor=false", "-c", f"core.excludesFile={os.devnull}",
-                               "-C", str(root), *args], env=env, capture_output=True, timeout=30,
-                              stdin=subprocess.DEVNULL)
+        return trusted_git.run(root, *args)
+    except trusted_git.NoTrustedGit as exc:
+        raise Unknown("trusted Git executable is unavailable") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise Unknown("local Git command could not complete") from exc
-    return done
 
 
 def normalise(raw):
@@ -170,7 +188,7 @@ def read_project(repo, entries):
     if raw is None:
         raise Unknown("ops/project.json is not tracked in the target repo: render reads the Git index, so run `git add ops/project.json` first")
     try:
-        value = json.loads(decode(raw), object_pairs_hook=_unique, parse_constant=_reject)
+        value = trusted_git.strict_json(decode(raw))
     except (ValueError, RecursionError) as exc:
         raise Unknown("ops/project.json is malformed") from exc
     if not isinstance(value, dict):
@@ -180,19 +198,6 @@ def read_project(repo, entries):
     return value
 
 
-def _unique(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
-
-
-def _reject(_value):
-    raise ValueError("nonstandard JSON number")
-
-
 def read_contract(contract_repo, rev):
     """Verify the pin against the contract repo, then read the contract file at it. Any failure is Unknown."""
     if not isinstance(rev, str) or not SHA.fullmatch(rev):
@@ -200,7 +205,10 @@ def read_contract(contract_repo, rev):
     contract_repo = Path(contract_repo)
     if not contract_repo.is_dir():
         raise Unknown("contract repo directory is missing")
-    top = git(contract_repo, "rev-parse", "--show-toplevel").decode().strip()
+    done = git_run(contract_repo, "rev-parse", "--show-toplevel")
+    if done.returncode:
+        raise Unknown("the contract repo path is not a Git repository")
+    top = done.stdout.decode("utf-8", "replace").strip()
     if not top or not os.path.samefile(top, contract_repo):
         raise Unknown("the contract repo path must be a repository root")
     kind = git_run(contract_repo, "cat-file", "-t", rev)
@@ -222,7 +230,11 @@ def read_registry_refs(ttn_root, ref=None):
     name one. The registry is the checker's own record, so it is read as a committed blob at refs/remotes/origin/main
     of ttn-dev-main (the approved line, the same anchor as the freeze record): never the working tree, the target's
     HEAD or the contract pin. A missing ref or blob, a blob that is not a regular file and an unparsable blob are
-    Unknown; an empty registry ({}) is valid and leaves the commands unbound (the pin checks stay in force)."""
+    Unknown, and so is a `projects` that is present but not an object; an empty registry ({}) is valid and leaves the
+    commands unbound (the pin checks stay in force).
+    `ref` is resolved to a commit id once and every read below uses that id, so a ref that moves meanwhile changes
+    nothing. This function proves no root: repo.py (check, render, lock) and ai3-overlay.py (plan, apply) pass the
+    commit whose root the host binding has proven (repo.py proven_authority_line), never a ref name."""
     ref = ref or APPROVED_LINE  # an explicit --ttn-root / AI3_TTN_ROOT reads that checkout's HEAD instead
     root = Path(ttn_root)
     if not root.is_dir():
@@ -231,9 +243,11 @@ def read_registry_refs(ttn_root, ref=None):
     top = "" if done.returncode else done.stdout.decode("utf-8", "replace").strip()
     if not top or not os.path.samefile(top, root):
         raise Unknown("the ttn-dev-main path must be a repository root")
-    if git_run(root, "rev-parse", "--verify", "--quiet", ref + "^{commit}").returncode:
+    done = git_run(root, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
+    commit = "" if done.returncode else done.stdout.decode("ascii", "replace").strip()
+    if not SHA.fullmatch(commit):
         raise Unknown("ttn-dev-main has no refs/remotes/origin/main (the approved line)")
-    done = git_run(root, "ls-tree", "-z", ref, "--", REGISTRY)
+    done = git_run(root, "ls-tree", "-z", commit, "--", REGISTRY)
     row = "" if done.returncode else done.stdout.decode("utf-8", "replace").split("\0")[0]
     meta, _, path = row.partition("\t")
     fields = meta.split()
@@ -243,13 +257,28 @@ def read_registry_refs(ttn_root, ref=None):
         raise Unknown("the registry is not a regular file at origin/main of ttn-dev-main")
     raw = git(root, "cat-file", "blob", fields[2])
     try:
-        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique, parse_constant=_reject)
+        value = trusted_git.strict_json(raw.decode("utf-8-sig"))
     except (ValueError, RecursionError) as exc:  # UnicodeError is a ValueError
         raise Unknown("the registry is malformed") from exc
     if not isinstance(value, dict):
         raise Unknown("the registry root is not an object")
-    projects = value.get("projects")
-    return value.get("board_generator_ref"), value.get("board_validator_ref"), projects if isinstance(projects, dict) else {}
+    projects = value.get("projects", {})
+    if not isinstance(projects, dict):  # a present table that is not an object is missing evidence, never an empty table
+        raise Unknown("the registry's `projects` is not an object")
+    return value.get("board_generator_ref"), value.get("board_validator_ref"), projects
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _reject(_value):
+    raise ValueError("nonstandard JSON number")
 
 
 def pinned_revision(repo, entries):
@@ -257,7 +286,7 @@ def pinned_revision(repo, entries):
     if raw is None:
         raise Unknown("no --rev given and the repo has no tracked lock to take a pin from")
     try:
-        pin = json.loads(decode(raw)).get("source_commit")
+        pin = json.loads(decode(raw), object_pairs_hook=_unique, parse_constant=_reject).get("source_commit")
     except (ValueError, AttributeError) as exc:
         raise Unknown("the repo's lock file is malformed") from exc
     if not isinstance(pin, str) or not SHA.fullmatch(pin):
@@ -330,7 +359,19 @@ def ttn_board(project_id, board_json, html, entries, refs):
     return (source or board_json), placed
 
 
-def render_agents(project, entries, short_commit, notes, refs):
+INTERPRETERS = {"python", "python3", "py", "node", "bash", "sh", "pwsh", "powershell"}
+
+
+def released_command(value, source_repo):
+    """A registry command that names no interpreter (`tools/board.py generate`) is a script of the TTN root. Outside the
+    tool source that root's `tools/` is not the repo's own, so it is spelled with the `T/` TTN-root marker the board
+    paths already use: `py -3 T/tools/board.py generate`. The tool source keeps the command as registered."""
+    if source_repo or value is None or value.split()[0] in INTERPRETERS:
+        return value
+    return "py -3 T/" + value
+
+
+def render_agents(project, entries, short_commit, notes, refs, source_repo=False):
     project_id = project["project_id"]
     actions = first_action_blocks(project)
     name = text_value(project, "display_name", notes)
@@ -342,25 +383,32 @@ def render_agents(project, entries, short_commit, notes, refs):
                    and resolver(project, "board") is None else None))
     board_json = path_value(resolver(project, "board"))
     if board_json is None and not pending:
-        notes.append(("board_json_path", "PROJECT-FIELD-ABSENT"))
+        notes.append(("board_json_path", "PROJECT-FIELD-UNSAFE" if resolver(project, "board") is not None
+                      else "PROJECT-FIELD-ABSENT"))
     html = path_value(resolver(project, "board_html")) or path_value(resolver(project, "legacy_board"))
     essentials = text_value(project, "essentials", notes)
     board_json, board_html_ttn = ttn_board(project_id, board_json, html, entries, refs)
+    if board_json and not board_json.startswith("`") and board_json not in entries:
+        notes.append(("board_json_path", "BOARD-JSON-UNTRACKED"))
     # The commands come from the registered common release, never from the target's own project.json.
-    generate, check = command_value(refs[0]), command_value(refs[1])
+    generate = released_command(command_value(refs[0]), source_repo)
+    check = released_command(command_value(refs[1]), source_repo)
     for label, raw, value in (("board_generate_command", refs[0], generate), ("board_check_command", refs[1], check)):
         if value is None:
             notes.append((label, "REGISTRY-REF-ABSENT" if raw is None else "REGISTRY-REF-UNSAFE"))
     if html is None and pending:
         board_html = f"`{UNBOUND}`"
     elif html is None:
-        notes.append(("board_html_path", "PROJECT-FIELD-ABSENT"))
+        notes.append(("board_html_path", "PROJECT-FIELD-UNSAFE" if (resolver(project, "board_html") is not None
+                                                                    or resolver(project, "legacy_board") is not None)
+                      else "PROJECT-FIELD-ABSENT"))
         board_html = f"`{UNBOUND}`"
     elif html in entries:
         board_html = f"[generated board](<{html}>)"
     elif board_html_ttn:
         board_html = f"generated board {board_html_ttn}"
     else:
+        notes.append(("board_html_path", "BOARD-HTML-UNTRACKED"))
         board_html = f"generated board `{html}`"
     board_source = board_json if (board_json or "").startswith("`") else f"`{board_json or UNBOUND}`"
     lines = [
@@ -412,13 +460,42 @@ def first_action_blocks(project):
     return blocks
 
 
+QUOTE_CHARS = "\"'\u2018\u2019\u201c\u201d"  # a rule title with any quote form is a quotation, never listed
 SECTION = re.compile(r"(?m)^#{1,2} (.+?)\s*$")
 RULE = re.compile(r"(?m)^- \*\*(.+?)\*\*")
 
 
+def fenced_spans(text):
+    """The (start, end) offsets of every fenced code block (a ``` or ~~~ fence up to its matching close, or the end)."""
+    spans, start, marker, offset = [], None, None, 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip(" ")
+        fence = stripped[:3] if stripped[:3] in ("```", "~~~") and len(line) - len(stripped) <= 3 else None
+        if start is None and fence:
+            start, marker = offset, fence
+        elif start is not None and fence == marker:
+            spans.append((start, offset + len(line)))
+            start = marker = None
+        offset += len(line)
+    if start is not None:
+        spans.append((start, offset))
+    return spans
+
+
+def unfenced(text):
+    """The text with every fenced code block blanked out (rule bullets shown inside one are examples, not rules)."""
+    pieces, last = [], 0
+    for start, end in fenced_spans(text):
+        pieces.append(text[last:start])
+        last = end
+    pieces.append(text[last:])
+    return "".join(pieces)
+
+
 def contract_sections(contract):
     text = decode(contract)
-    marks = list(SECTION.finditer(text))
+    spans = fenced_spans(text)
+    marks = [m for m in SECTION.finditer(text) if not any(a <= m.start() < b for a, b in spans)]
     for number, mark in enumerate(marks):
         end = marks[number + 1].start() if number + 1 < len(marks) else len(text)
         yield mark.group(1), text[mark.start():end]
@@ -449,8 +526,8 @@ def render_baseline(project, full, contract):
     ]
     titles = []
     for title, body in sections:
-        found = [one_line(m.group(1)).rstrip(".:") for m in RULE.finditer(body)]
-        shown = [t for t in found if len(t) <= 60 and '"' not in t and "\u201c" not in t]
+        found = [one_line(m.group(1)).rstrip(".:") for m in RULE.finditer(unfenced(body))]
+        shown = [t for t in found if len(t) <= 60 and not any(c in t for c in QUOTE_CHARS)]
         titles.append((title, shown, len(found) - len(shown)))
         lines.append(f"| {cell(title)} | {len(found)} | `{sha256(body.encode('utf-8'))}` |")
     lines += ["", "## Rule titles", ""]
@@ -464,11 +541,11 @@ def render_baseline(project, full, contract):
     return ("\n".join(lines).rstrip("\n") + "\n").encode("utf-8")
 
 
-def build_outputs(project, entries, full, contract, refs):
+def build_outputs(project, entries, full, contract, refs, source_repo=False):
     """The four managed files and the UNBOUND notes for one pin."""
     notes = []
     outputs = {
-        "AGENTS.md": render_agents(project, entries, full[:12], notes, refs),
+        "AGENTS.md": render_agents(project, entries, full[:12], notes, refs, source_repo),
         "CLAUDE.md": b"@AGENTS.md\n",
         "GEMINI.md": b"@./AGENTS.md\n",
         "CODEX.md": CODEX_POINTER,
@@ -488,15 +565,15 @@ def render_all(repo, rev, contract_repo, ttn_root, registry_ref=None):
         rev = pinned_revision(repo, entries)
     full, contract = read_contract(contract_repo, rev)
     refs = read_registry_refs(ttn_root, registry_ref)
-    outputs, notes = build_outputs(project, entries, full, contract, refs)
+    outputs, notes = build_outputs(project, entries, full, contract, refs, is_tool_source(repo))
 
     def earlier():
-        return earlier_render(repo, entries, project, refs, contract_repo, full)
+        return earlier_render(repo, entries, project, refs, contract_repo, full, ttn_root, registry_ref)
 
     return outputs, notes, full, sha256(contract), project["project_id"], entries, earlier
 
 
-def earlier_render(repo, entries, project, refs, contract_repo, full):
+def earlier_render(repo, entries, project, refs, contract_repo, full, ttn_root=None, registry_ref=None):
     """(outputs, lock bytes) as the pin recorded in the repo's tracked lock renders them, with today's other inputs;
     None when there is no usable earlier pin (no tracked lock, an unverifiable pin, or the same pin as now). A tracked
     file byte-equal to this render is stale (a legitimate pin bump), not a hand edit."""
@@ -505,11 +582,12 @@ def earlier_render(repo, entries, project, refs, contract_repo, full):
         if old_pin == full:
             return None
         old_full, old_contract = read_contract(contract_repo, old_pin)
-        outputs, _ = build_outputs(project, entries, old_full, old_contract, refs)
+        outputs, _ = build_outputs(project, entries, old_full, old_contract, refs, is_tool_source(repo))
     except Unknown:
         return None
     return outputs, lock_bytes(outputs, old_full, sha256(old_contract), project["project_id"], project.get("vendored"),
-                              is_tool_source(repo), render_exceptions(project.get("render_exceptions"), repo))
+                              is_tool_source(repo),
+                               render_exceptions(project.get("render_exceptions"), repo, ttn_root, registry_ref))
 
 
 # The tool set every repo carries beside repo.py (ai3-overlay copies it); the lock pins each file's digest so the
@@ -621,19 +699,47 @@ def origin_slug(repo):
     return match[1].lower() if match else None
 
 
-def committed_ruling(repo, ruling):
-    """The text of the `## <id>` section of the repo's COMMITTED docs/handoffs/RULES.md (git HEAD, never the working
-    tree), up to the next `## ` heading, or None when `ruling` is not a rule id with such a heading. The one ruling
-    check; the release checker and the lock share it."""
+ttn_proof = None  # set by repo.py: (root) -> None when root proves it is TTN's repository, else the reason; unset, committed_ruling refuses everything
+
+
+def committed_ruling(ttn_root, ruling, ref, why=None):
+    """The text of the `## <id>` section of the TTN authority's COMMITTED docs/handoffs/RULES.md, up to the next `## `
+    heading, read at the commit `ref`: the full commit id the host binding proved (repo.py authority_line, which is the
+    checkout's HEAD commit when --ttn-root / AI3_TTN_ROOT binds the check to it, else the commit refs/remotes/origin/main
+    named when its root was proven; proven_authority_line returns the same for render and lock), so the root-commit pin
+    applies to check, render and lock alike. `ref` is required and is never a name: a missing, empty or non-commit-id `ref`
+    ("HEAD", a branch name, an abbreviation) is refused, so no call falls back to reading a ref by name from a root whose
+    origin URL alone says it is TTN's. Never the working tree and never the checked repo's own RULES.md (a repo cannot
+    exempt itself). The TTN root must also prove it is TTN's repository (ttn_proof, repo.prove_ttn_root: its own repository
+    root, origin ttn-repo/ttn-dev-main), so a foreign repo, even the checked one, exempts nothing, while ttn-dev-main
+    checking itself passes. Fail-closed: None when `ruling` is not a rule id, the proof, root, ref or blob fails or the
+    heading is absent; each cause is appended to the `why` list when one is given."""
+    def refuse(reason):
+        if why is not None:
+            why.append(f"{ruling}: {reason}")
+        return None
     if not isinstance(ruling, str) or not RULING_ID.match(ruling):
-        return None
+        return refuse("not a rule id")
+    if ttn_root is None:
+        return refuse("no TTN root bound")
+    if not isinstance(ref, str) or not SHA.fullmatch(ref):
+        return refuse("no proven commit id given as the ref (a name is never read)")
+    root = Path(ttn_root)
+    anchor = ref
     try:
-        text = decode(git(repo, "show", f"HEAD:{RULES_FILE}"))
-    except Unknown:
-        return None
+        if not root.is_dir():
+            return refuse("the TTN root is not a directory")
+        if ttn_proof is None:
+            return refuse("the TTN root identity check is unavailable")
+        reason = ttn_proof(root)
+        if reason:
+            return refuse("TTN root not proven: " + reason)
+        text = decode(git(root, "show", f"{anchor}:{RULES_FILE}"))
+    except (Unknown, OSError) as exc:
+        return refuse(f"{RULES_FILE} not readable at {anchor} ({exc})")
     heading = re.search(r"(?m)^## " + re.escape(ruling) + r"[ \t]*$", text)
     if heading is None:
-        return None
+        return refuse(f"no `## {ruling}` heading in {RULES_FILE} at {anchor}")
     following = re.search(r"(?m)^## ", text[heading.end():])
     return text[heading.end():heading.end() + following.start()] if following else text[heading.end():]
 
@@ -645,27 +751,28 @@ def names_repo(text, slug):
     return re.search(r"(?i)(?<![\w./-])(?:" + re.escape(owner) + "/)?" + re.escape(name) + r"(?![\w-])", text) is not None
 
 
-def exception_entries(value, repo=None):
+def exception_entries(value, repo=None, ttn_root=None, ref=None, why=None):
     """The honoured entries of ops/project.json `render_exceptions`, as {path: entry}. An entry is honoured only when
     it names CLAUDE.md (the one file a repo may keep by design), has a reason, names its repo (`repo`: owner/name) and
-    that repo is the checkout's origin remote, and its `ruling` is a `## <id>` heading in the committed
-    docs/handoffs/RULES.md whose section text names that repo (ttn orchestrator dec 7th's ruling, 2026-12-06: an entry
-    carried into another repo declares nothing). Any other entry declares nothing (the file fails as the drift it is)."""
+    that repo is the checkout's origin remote, and its `ruling` is a `## <id>` heading in the TTN root's committed
+    docs/handoffs/RULES.md (committed_ruling) whose section text names that repo (ttn orchestrator dec 7th's ruling,
+    2026-12-06: an entry carried into another repo declares nothing). Any other entry declares nothing (the file fails
+    as the drift it is); a ruling that cannot be read appends its reason to the `why` list when one is given."""
     found = {}
     slug = origin_slug(repo) if repo is not None else None
     for item in value if isinstance(value, list) else ():
         if not (slug and isinstance(item, dict) and item.get("path") == EXCEPTABLE and isinstance(item.get("reason"), str)
                 and item["reason"].strip() and isinstance(item.get("repo"), str) and item["repo"].lower() == slug):
             continue
-        section = committed_ruling(repo, item.get("ruling"))
+        section = committed_ruling(ttn_root, item.get("ruling"), ref, why)
         if section is not None and names_repo(section, slug):
             found[item["path"]] = item
     return found
 
 
-def render_exceptions(value, repo=None):
+def render_exceptions(value, repo=None, ttn_root=None, ref=None, why=None):
     """{path: reason} of the honoured `render_exceptions` entries (exception_entries): the shape the lock records."""
-    return {path: item["reason"] for path, item in exception_entries(value, repo).items()}
+    return {path: item["reason"] for path, item in exception_entries(value, repo, ttn_root, ref, why).items()}
 
 
 def excused(repo, entries, found, excepted):
@@ -734,14 +841,34 @@ def destination(root, path):
     return dest
 
 
-def drift(repo, entries, outputs, lock=None, earlier=None, stale_lock=False):
+def locked_digests(repo, entries):
+    """(source_commit, {path: sha256}) from the tracked lock, read through the same index blob as every other managed
+    file; (None, {}) when the lock is missing, unreadable or has no digests object."""
+    raw = managed_blob(repo, entries, LOCK)
+    if raw is None:
+        return None, {}
+    try:
+        value = json.loads(decode(raw))
+        digests = value.get("digests")
+        pin = value.get("source_commit")
+    except (ValueError, AttributeError, Unknown):
+        return None, {}
+    return pin, digests if isinstance(digests, dict) else {}
+
+
+def drift(repo, entries, outputs, lock=None, earlier=None, stale_lock=False, pin=None):
     """Rows (path, kind, code): DRIFT (a hand edit), STALE (unedited, but rendered at the lock's earlier pin: the
     legitimate result of a pin bump, which --write may overwrite) and ABSENT. Unknown for a managed path that is
     tracked or present as anything but a clean regular file. The tracked blob is compared byte for byte (S02 hashes
     it raw); only the worktree read is line-ending normalised. `earlier` (optional) returns (outputs, lock bytes) as
     the tracked lock's own pin renders them, or None: only a file byte-equal to that render is STALE, never a
     differing one. The tracked lock is compared with `lock`; it is STALE only when `stale_lock` and equal to the
-    earlier lock, else a difference is DRIFT LOCK-DIFF."""
+    earlier lock, else a difference is DRIFT LOCK-DIFF.
+    RS1: a tracked file that differs from both renders is also STALE (GEN-STALE-SOURCE: rendered from earlier sources,
+    unedited) when its sha256 equals the tracked lock's `digests[path]` and that lock's pin is verifiable (the same pin
+    as `pin`, or an earlier pin that renders). A missing or unreadable lock, no digest for the path, or an unverifiable
+    pin keeps DRIFT GEN-DIFF. Known limit: a hand edit that also rewrites the lock's digest to match passes as STALE;
+    S02 and review see the lock change."""
     rows = []
     baseline = []
 
@@ -750,6 +877,7 @@ def drift(repo, entries, outputs, lock=None, earlier=None, stale_lock=False):
             baseline.append(earlier() if earlier is not None else None)
         return baseline[0]
 
+    lock_pin, digests = locked_digests(repo, entries)
     for path in (p for p in MANAGED if p in outputs):  # a vendored path has no generated output
         tracked = managed_blob(repo, entries, path)
         work = destination(repo, path)
@@ -761,22 +889,30 @@ def drift(repo, entries, outputs, lock=None, earlier=None, stale_lock=False):
                 rows.append((path, "ABSENT", "GEN-ABSENT"))
             continue
         accepted = [outputs[path]]
+        code = "GEN-STALE"
         if tracked != outputs[path]:
             old = before()
-            if old is None or tracked != old[0][path]:
+            if old is not None and tracked == old[0][path]:
+                accepted.append(old[0][path])
+            elif (digests.get(path) == sha256(tracked)
+                  and (old is not None or (pin is not None and lock_pin == pin))):
+                accepted.append(tracked)  # RS1: the lock's own digest says it is the unedited earlier-source render
+                code = "GEN-STALE-SOURCE"
+            else:
                 rows.append((path, "DRIFT", "GEN-DIFF"))
                 continue
-            accepted.append(old[0][path])
         stale = tracked != outputs[path]
         if worktree is None:  # tracked, but missing from the worktree
             rows.append((path, "ABSENT", "GEN-ABSENT"))
         elif worktree not in accepted:
             rows.append((path, "DRIFT", "GEN-DIFF-WORKTREE"))
         elif stale:
-            rows.append((path, "STALE", "GEN-STALE"))
+            rows.append((path, "STALE", code))
     if lock is not None:
         tracked = managed_blob(repo, entries, LOCK)
         destination(repo, LOCK)
+        if tracked is None and any(managed_blob(repo, entries, path) is not None for path in MANAGED if path in outputs):
+            rows.append((LOCK, "ABSENT", "LOCK-ABSENT"))  # tracked outputs with no tracked lock to vouch for them
         if tracked is not None and tracked != lock:
             old = before() if stale_lock else None
             if old is not None and tracked == old[1]:
@@ -872,6 +1008,9 @@ def run(args, repo, command, ttn_root, registry_ref=None):
     except Unknown as exc:
         print("UNKNOWN: " + str(exc), file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(f"UNKNOWN: a file system step failed ({type(exc).__name__})", file=sys.stderr)
+        return 2
 
 
 def _run(args, repo, command, ttn_root, registry_ref=None):
@@ -887,7 +1026,8 @@ def _run(args, repo, command, ttn_root, registry_ref=None):
         repo, args.rev, args.contract_repo, ttn_root, registry_ref)
     files = dict(outputs)
     declared = read_project(repo, entries)
-    excepted = render_exceptions(declared.get("render_exceptions"), repo)
+    refused = []
+    excepted = render_exceptions(declared.get("render_exceptions"), repo, ttn_root, registry_ref, refused)
     fresh_lock = lock_bytes(outputs, full, contract_sha, project_id, declared.get("vendored"),
                             is_tool_source(repo), excepted)
     if command == "lock":
@@ -895,7 +1035,7 @@ def _run(args, repo, command, ttn_root, registry_ref=None):
     # Measured before anything is written: a hand edit must never be overwritten or hidden by --write. Both commands
     # compare the tracked lock with the fresh one; only `lock` (which writes the lock) may treat an earlier-pin lock
     # as stale, so `render --write` never moves the four files away from the lock.
-    found = drift(repo, entries, outputs, fresh_lock, earlier, stale_lock=command == "lock")
+    found = drift(repo, entries, outputs, fresh_lock, earlier, stale_lock=command == "lock", pin=full)
     # `lock --write` writes the lock itself, so a lock that differs (LOCK-DIFF) is printed but never blocks it.
     # A declared render exception excuses only `lock --write`, and only for its own file: that file is never written
     # (never overwritten), and `render --write` keeps refusing it.
@@ -915,6 +1055,8 @@ def _run(args, repo, command, ttn_root, registry_ref=None):
         for path in files:
             destination(repo, path)
     if out is None and not can_write:
+        if inside(tempfile.gettempdir(), repo):
+            raise Unknown("the temp dir is inside the target repo; pass --out outside it")
         out = Path(tempfile.mkdtemp(prefix="repo-render-"))
     if out is not None:
         write_files(out, files)
@@ -924,14 +1066,17 @@ def _run(args, repo, command, ttn_root, registry_ref=None):
         print(f"FILE {path} {sha256(files[path])}")
     # TTN-approved for now: the contract-rules half is the fixed BASELINE pointer, with no selector.
     print("NOTE applicable_contract_rules: pointer, no selector")
+    for reason in refused:
+        print("NOTE render_exceptions refused " + reason)
     for field, code in notes:
         print(f"UNBOUND {field} {code}")
     if can_write:
         write_files(repo, files, report=True)  # the four outputs, and the lock beside them for `lock`
-        found = [row for row in found if row[1] not in ("ABSENT", "STALE")
-                 and not (command == "lock" and row[0] == LOCK) and row[0] not in kept]  # written just now
+        # `render` never writes the lock, so a LOCK-ABSENT row stays; `lock` writes it, so its own row goes
+        found = [row for row in found if (row[1] not in ("ABSENT", "STALE") or (command == "render" and row[0] == LOCK))
+                 and not (command == "lock" and row[0] == LOCK) and row[0] not in kept]  # `render` never writes the lock, so its absence stays; written just now
     for path, kind, code in found:
         print(f"{kind} {path} {code}")
-    if notes:
-        return 2
-    return 1 if found else 0
+    if found:  # an established violation outranks a field left unbound
+        return 1
+    return 2 if notes else 0

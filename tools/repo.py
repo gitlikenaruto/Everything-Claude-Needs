@@ -4,10 +4,11 @@ OVERLAY moves to ops/standard once C21 lands.
 """
 
 import argparse
+from bisect import bisect_left
 from collections import defaultdict
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
-from functools import cached_property
+from functools import cached_property, lru_cache
 import importlib.util
 from io import BytesIO
 import hashlib
@@ -25,48 +26,17 @@ import sys
 import tempfile
 import time
 from types import ModuleType, SimpleNamespace
+import unicodedata
 from urllib.parse import unquote, urlsplit
 
 
 OFFLINE_RULES = ("S01", "S02", "S03", "S04", "S05", "S06", "S08", "S13")
 RULE_IDS = tuple(f"S{number:02d}" for number in range(1, 16))
 REPORT_ONLY_RULES = ("S14", "S15")  # warnings only: never an exit 1 on existing main content
-HERE = Path(__file__).resolve().parent
-# The checker is distributed with this sibling. Load it independently of the audited cwd.
-_git_spec = importlib.util.spec_from_file_location("repo_trusted_git", HERE / "trusted_git.py")
-trusted_git = importlib.util.module_from_spec(_git_spec)
-_bytecode = sys.dont_write_bytecode
-try:
-    sys.dont_write_bytecode = True
-    _git_spec.loader.exec_module(trusted_git)
-except (OSError, ImportError, SyntaxError):
-    trusted_git = None
-finally:
-    sys.dont_write_bytecode = _bytecode
-# `render` and `lock` live in the sibling module (ai3/C1b part 1).
-_render_spec = importlib.util.spec_from_file_location("repo_render", HERE / "repo_render.py")
-repo_render = importlib.util.module_from_spec(_render_spec)
-_bytecode = sys.dont_write_bytecode
-try:
-    sys.dont_write_bytecode = True
-    _render_spec.loader.exec_module(repo_render)
-except (OSError, ImportError, SyntaxError):
-    repo_render = None  # `check` (S01-S08) still runs; `render` and `lock` report UNKNOWN (exit 2)
-finally:
-    sys.dont_write_bytecode = _bytecode
-
-# S13 renders MAP.md with the sibling generator (T/tools/map-gen.py); without it the rule is UNKNOWN.
-_map_spec = importlib.util.spec_from_file_location("map_gen", HERE / "map-gen.py")
-map_gen = importlib.util.module_from_spec(_map_spec)
-_bytecode = sys.dont_write_bytecode
-try:
-    sys.dont_write_bytecode = True
-    _map_spec.loader.exec_module(map_gen)
-except (OSError, ImportError, SyntaxError):
-    map_gen = None
-finally:
-    sys.dont_write_bytecode = _bytecode
-
+# This file's folder as it was invoked: absolute, never resolved (and no `..` collapsed), so the checked loader's walk
+# over the path (plain_path) sees a tools/ folder, or any folder above it, that is a junction or symlink. A resolved
+# path would have swapped the link for its target before the check could see it.
+HERE = Path(__file__).absolute().parent
 # Live rules S07, S09-S12 (ai3/C1b part 2) live in a sibling module. It is code: it is never imported with this file (an
 # offline check, a --help and a wrong argument never run it); a live rule loads it on demand, from a plain file inside
 # this folder only (no link or reparse point on the path), and executes exactly the bytes it just read.
@@ -222,6 +192,34 @@ def read_bytes(path):
         raise Unavailable("file is missing or unreadable") from exc
 
 
+# The checker is distributed with these siblings (trusted_git, repo_render, map-gen). Each is loaded independently of the
+# audited cwd and, like repo_live, only from a plain regular unlinked single-link file in this folder, executing exactly
+# the bytes just read; a sibling that fails any of that leaves its name None (the rules that need it report UNKNOWN).
+def _load_sibling(module_name, file_name, preset=None):
+    path = HERE / file_name
+    bytecode = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        source = read_bytes(path)
+        module = ModuleType(module_name)
+        module.__file__ = str(path)
+        module.__dict__.update(preset or {})
+        exec(compile(source, str(path), "exec"), module.__dict__)
+        return module
+    except (Unavailable, OSError, ImportError, SyntaxError):
+        return None
+    finally:
+        sys.dont_write_bytecode = bytecode
+
+
+trusted_git = _load_sibling("repo_trusted_git", "trusted_git.py")
+# `render` and `lock` live in the sibling module (ai3/C1b part 1); without it `check` (S01-S08) still runs and they report UNKNOWN (exit 2).
+# repo_render takes the trusted_git loaded (or refused: None) above; it never loads that file a second, unchecked time.
+repo_render = _load_sibling("repo_render", "repo_render.py", {"PRELOADED_TRUSTED_GIT": trusted_git})
+# S13 renders MAP.md with the sibling generator (T/tools/map-gen.py); without it the rule is UNKNOWN.
+map_gen = _load_sibling("map_gen", "map-gen.py", {"PRELOADED_TRUSTED_GIT": trusted_git})  # the same module, never a second load
+
+
 def decode(raw):
     try:
         return raw.decode("utf-8-sig")
@@ -229,22 +227,11 @@ def decode(raw):
         raise Unavailable("text is not valid UTF-8") from exc
 
 
-def unique_pairs(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
-
-
-def reject_json_constant(_value):
-    raise ValueError("nonstandard JSON number")
-
-
 def json_object(raw):
+    if trusted_git is None:
+        raise Unavailable("trusted Git environment helper is unavailable")
     try:
-        value = json.loads(decode(raw), object_pairs_hook=unique_pairs, parse_constant=reject_json_constant)
+        value = trusted_git.strict_json(decode(raw))
     except (ValueError, RecursionError) as exc:
         raise Unavailable("JSON is malformed or ambiguous") from exc
     if not isinstance(value, dict):
@@ -287,20 +274,12 @@ def git(root, *args, fixture=False, input_data=None):
     if PureWindowsPath(str(root)).drive.startswith("\\\\"):
         raise Unavailable("network-share Git roots are unavailable offline")
     env = child_env()
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_COUNT="0", GIT_NO_LAZY_FETCH="1",
-               GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="")
     if fixture:
         env["GIT_TEMPLATE_DIR"] = ""
-    tool = trusted_git.trusted_git(path_env=env["PATH"])
-    if tool is None:
-        raise Unavailable("trusted Git executable is unavailable")
-
-    try:
-        # Ignore each machine’s global exclusions so the S04 probes measure checkout policy.
-        command = [tool, "-c", "core.fsmonitor=false", "-c", f"core.excludesFile={os.devnull}",
-                   "-C", str(root), *args]
-        return subprocess.run(command, env=env, capture_output=True, timeout=30, input=input_data,
-                              stdin=subprocess.DEVNULL if input_data is None else None)
+    try:  # the shared runner ignores each machine's global exclusions, so the S04 probes measure checkout policy
+        return trusted_git.run(root, *args, env=env, input_data=input_data)
+    except trusted_git.NoTrustedGit as exc:
+        raise Unavailable("trusted Git executable is unavailable") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise Unavailable("local Git command could not complete") from exc
 
@@ -336,6 +315,37 @@ def index_files(root):
     return index
 
 
+def prove_ttn_root(root, pins=None):
+    """The HEAD commit of `root` once it proves it is TTN's own repository (shared by Context.authority_revision and the
+    CLAUDE.md exception ruling read of repo_render): `root` is the top of its own repository, its origin remote is
+    TTN_REMOTE, and, when `pins` (the independently bound root commits) is given, its root commits equal them. Raises
+    Unavailable with the reason."""
+    if discover_root(root) != root:
+        raise Unavailable("TTN binding is not its own repository root")
+    origin = decode(git_output(root, "config", "--local", "--get", "remote.origin.url")).rstrip("\r\n")
+    if origin_identity(origin, allow_slug=False) != origin_identity(TTN_REMOTE):
+        raise Unavailable("TTN origin disagrees with the independent binding")
+    revision = decode(git_output(root, "rev-parse", "--verify", "HEAD^{commit}")).strip()
+    if not SHA.fullmatch(revision):
+        raise Unavailable("TTN authority revision is unavailable")
+    if pins is not None and set(decode(git_output(root, "rev-list", "--max-parents=0", revision)).splitlines()) != pins:
+        raise Unavailable("TTN root commit disagrees with the independent binding")
+    return revision
+
+
+def ttn_root_reason(root):
+    """None when `root` proves it is TTN's repository (prove_ttn_root), else the reason."""
+    try:
+        prove_ttn_root(Path(root))
+    except (Unavailable, OSError) as exc:
+        return str(exc)
+    return None
+
+
+if repo_render is not None:
+    repo_render.ttn_proof = ttn_root_reason
+
+
 class Context:
     def __init__(self, directory, mode, ttn_root, host_root, *, scanner_path=None, contract_repo=None, scratch_dir=None):
         self.root = directory
@@ -349,7 +359,10 @@ class Context:
         self.ttn_root = TTN_MAIN if ttn_root is None else ttn_root
         self._host_root = host_root
         self._contract_repo = contract_repo
-        self.registry_ref = None  # "HEAD" when --ttn-root or AI3_TTN_ROOT names the authority checkout
+        # registry_ref is only a flag: "HEAD" when --ttn-root or AI3_TTN_ROOT names the authority checkout, else None. It selects
+        # which commit authority_line proves (that checkout's HEAD commit, or the one refs/remotes/origin/main names); the registry
+        # and the rulings (repo_render.committed_ruling `ref`) are then read at that commit id, never at "HEAD" or a ref name.
+        self.registry_ref = None
         self.observed_paths = set()
         self.blobs = {}
         self.public_id = "unknown"
@@ -369,6 +382,12 @@ class Context:
             self.project_id = project_id
         except Unavailable as exc:
             self.project_error = "invalid" if isinstance(exc, InvalidDeclaration) else "unavailable"
+
+    def git_run(self, directory, *args):
+        """(exit code, stripped stdout text) of one trusted-Git query in another folder (live S11 reads each chat's own worktree)."""
+        result = git(directory, *args)
+        return result.returncode, decode(result.stdout).strip()
+
     @cached_property
     def host_root(self):
         root = self._host_root
@@ -446,18 +465,36 @@ class Context:
                 and origin_identity(row.get("remote")) == origin_identity(TTN_REMOTE)}
         if len(pins) != 1 or not all(isinstance(pin, str) and SHA.fullmatch(pin) for pin in pins):
             raise Unavailable("independent TTN root-commit binding unavailable")
-        if discover_root(root) != root:
-            raise Unavailable("TTN binding is not its own repository root")
-        origin = decode(git_output(root, "config", "--local", "--get", "remote.origin.url")).rstrip("\r\n")
-        if origin_identity(origin, allow_slug=False) != origin_identity(TTN_REMOTE):
-            raise Unavailable("TTN origin disagrees with the independent binding")
-        revision = decode(git_output(root, "rev-parse", "--verify", "HEAD^{commit}")).strip()
-        if not SHA.fullmatch(revision):
-            raise Unavailable("TTN authority revision is unavailable")
-        roots = set(decode(git_output(root, "rev-list", "--max-parents=0", revision)).splitlines())
-        if roots != pins:
-            raise Unavailable("TTN root commit disagrees with the independent binding")
+        revision = prove_ttn_root(root, pins)
+        self._root_pins = pins
         return revision
+
+    def prove_line(self, line):
+        """The approved line is read only when its own root commit is the pinned one (HEAD is proven in authority_revision;
+        refs/remotes/origin/main of a checkout could point at foreign history). Returns the proven commit id: the
+        caller reads from that id, never from the ref again (the ref can move after the proof)."""
+        pins = self._root_pins if self.authority_revision else None
+        commit = decode(git_output(self.ttn_root, "rev-parse", "--verify", line + "^{commit}")).strip()
+        if not SHA.fullmatch(commit):
+            raise Unavailable("TTN approved line is unavailable")
+        roots = set(decode(git_output(self.ttn_root, "rev-list", "--max-parents=0", commit)).splitlines())
+        if roots != pins:
+            raise Unavailable("TTN approved line has a root commit that disagrees with the independent binding")
+        return commit
+
+    def authority_line(self):
+        """The one commit every registry, TTN-tree and release-render read of this check uses: the authority revision
+        when --ttn-root or AI3_TTN_ROOT binds the check to that checkout's HEAD, else the commit refs/remotes/origin/main
+        named when its root was proven. Resolved and proven once, then kept: no later read names the mutable ref."""
+        if not hasattr(self, "_authority_line"):
+            revision = self.authority_revision  # the binding is proven first
+            if self.registry_ref is not None:
+                self._authority_line = revision
+            else:
+                if git(self.ttn_root, "rev-parse", "--verify", "--quiet", APPROVED_LINE + "^{commit}").returncode:
+                    raise Unavailable("TTN checkout has no refs/remotes/origin/main to read the registry from")
+                self._authority_line = self.prove_line(APPROVED_LINE)
+        return self._authority_line
 
     def authority_bytes(self, path):
         return git_output(self.ttn_root, "show", f"{self.authority_revision}:{path}")
@@ -468,20 +505,16 @@ class Context:
             # committed blob, never the working file (ai3/C22 G2), read the way repo_render.read_registry_refs reads it: a
             # check bound by --ttn-root or AI3_TTN_ROOT reads that checkout's HEAD; a plain check reads
             # refs/remotes/origin/main of the bound checkout (the live TTN checkout's HEAD is never fast-forwarded).
-            revision = self.authority_revision
-            if self.registry_ref is not None:
-                self._registry = json_object(self.authority_bytes(REGISTRY))
-                return self._registry
-            line = APPROVED_LINE
-            if git(self.ttn_root, "rev-parse", "--verify", "--quiet", line + "^{commit}").returncode:
-                raise Unavailable("TTN checkout has no refs/remotes/origin/main to read the registry from")
+            # Both branches read the blob the same way: its tree entry at the proven commit, and only as a regular file
+            # (a symlink blob whose text happens to parse as JSON is refused for a bound check as for a plain one).
+            line = self.authority_line()  # the proven commit id (the authority revision for a bound check), not a ref
             listed = decode(git_output(self.ttn_root, "ls-tree", "-z", line, "--", REGISTRY)).split("\0")[0]
             meta, _, path = listed.partition("\t")
             fields = meta.split()
             if len(fields) != 3 or path != REGISTRY:
-                raise Unavailable("the registry is not committed at origin/main of the TTN checkout")
+                raise Unavailable("the registry is not committed at the authority line of the TTN checkout")
             if fields[1] != "blob" or fields[0] not in ("100644", "100755"):
-                raise Unavailable("the registry is not a regular file at origin/main of the TTN checkout")
+                raise Unavailable("the registry is not a regular file at the authority line of the TTN checkout")
             self._registry = json_object(git_output(self.ttn_root, "cat-file", "blob", fields[2]))
         return self._registry
 
@@ -496,10 +529,7 @@ class Context:
     def ttn_tree(self):
         """{path: blob id} of the regular files committed at the TTN authority line, the same source as the registry."""
         if not hasattr(self, "_ttn_tree"):
-            revision = self.authority_revision  # the binding is proven first
-            line = revision if self.registry_ref is not None else APPROVED_LINE
-            if git(self.ttn_root, "rev-parse", "--verify", "--quiet", line + "^{commit}").returncode:
-                raise Unavailable("TTN checkout has no committed line to read boards from")
+            line = self.authority_line()  # the binding and the line are proven first; the same commit the registry is read from
             tree = {}
             for row in decode(git_output(self.ttn_root, "ls-tree", "-r", "-z", line)).split("\0"):
                 meta, _, path = row.partition("\t")
@@ -526,6 +556,19 @@ class Context:
                 raise Unavailable("host binding workspaces.json is missing or unreadable (the registry is read through it): "
                                   + str(exc)) from exc
         return self._workspaces
+
+
+def proven_authority_line(ttn_root=None, host_root=None, registry_ref=None):
+    """Context.authority_line for the callers outside `check` (`render`, `lock`, ai3-overlay.py plan and apply): the one
+    commit of the TTN checkout whose root commit the host binding (workspaces.json under host_root) proves. It is the
+    checkout's HEAD when registry_ref is set (--ttn-root, AI3_TTN_ROOT), else the commit refs/remotes/origin/main names.
+    Raises Unavailable when there is no ttn-dev-main binding, or the origin or root commit disagrees with it: the
+    caller reads no registry then (UNKNOWN, exit 2). No target checkout is needed, and none is read."""
+    ctx = Context.__new__(Context)  # only the authority fields: the proof never looks at the audited repo
+    ctx.ttn_root = TTN_MAIN if ttn_root is None else Path(ttn_root)
+    ctx._host_root = None if host_root is None else Path(host_root)
+    ctx.registry_ref = registry_ref
+    return ctx.authority_line()
 
 
 class Check:
@@ -568,8 +611,10 @@ class Check:
             self.unknown(str(exc), path)
             return None
 
+    checked = True  # a rule that read nothing sets this False: its info row stands alone, with no pass beside it
+
     def finish(self):
-        if all(row["status"] == "info" for row in self.results):
+        if self.checked and all(row["status"] == "info" for row in self.results):
             self.emit("pass", "Applicable checkout evidence agrees")
         return self.results
 
@@ -581,30 +626,8 @@ def exit_status(results):
     return 2 if "unknown" in statuses else 0
 
 
-FENCE = re.compile(r"^\s{0,3}(\x60{3,}|~{3,})")
-ATX_OPEN = re.compile(r"^ {0,3}#{1,6}[ \t]+")
-HEADING_MARKUP = re.compile(r"[\[\]<>\\&]")  # backticks and asterisks leave the renderer's slug unchanged
-HTML_BLOCK_START = re.compile(r" {0,3}</?[A-Za-z]")
-LIST_START = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]|$)")
 WRAPPED_EMPHASIS = re.compile(r"(_{1,2})([^\s_](?:[^_]*[^\s_])?)\1")
 INTRAWORD_UNDERSCORES = re.compile(r"(?:[^_]|(?<=[^\W_])_+(?=[^\W_]))*")
-STANDALONE_ANCHOR = re.compile(r"""\s{0,3}<a\s+(?:id|name)\s*=\s*(?:"([\w.:-]+)"|'([\w.:-]+)')\s*>\s*</a>\s*""", re.I)
-
-
-def prose_lines(text):
-    fence = None
-    for line in text.splitlines():
-        marker = FENCE.match(line)
-        if marker:
-            token = marker[1]
-            if fence is None:
-                fence = token
-            elif token.startswith(fence) and not line[marker.end():].strip():
-                fence = None
-        elif fence is None:
-            yield line
-
-
 def relative_link(source, url):
     try:
         info = urlsplit(url)
@@ -692,272 +715,6 @@ def check_owner_page(check):
         check.fail("operator page is not the generated one-link page", OWNER_PAGE)
 
 
-# --- target validation: every destination the raw text could carry, never a set of routes -------------------
-
-MAX_NESTING = 32
-UNSUPPORTED_DESTINATION = "link destination uses an unsupported or unclosed form"
-UNSUPPORTED_HTML = "raw HTML link construct is unsupported or unclosed"
-INLINE_OPEN = re.compile(r"\]\(")
-SKIP_SPACE = re.compile(r"[ \t\r\n]*")
-# A bare destination ends only at an ASCII space, tab, line ending or control character, at a parenthesis or at a
-# backslash. Unicode whitespace (U+00A0, U+2028, U+0085, ...) stays inside it, as in the rendered href.
-BARE_RUN = re.compile(r"[^\x00-\x20\x7f()\\]*")
-ASCII_SPACE = " \t\r\n"
-ANGLE_RUN = re.compile(r"[^<>\\\n]*")
-# A reference definition's delimiter: a label and "]:" at the start of a line or after container markers
-# (quote, list), with the destination on the same line or the next one.
-DEFINITION_PREFIX = r"(?m)^(?:[ \t]*(?:>|[-*+]|[0-9]{1,9}[.)]))*[ \t]*\["
-DEFINITION = re.compile(DEFINITION_PREFIX + r"[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?")
-DEFINITION_OPEN = re.compile(DEFINITION_PREFIX)  # a label that may span lines or hold "\]" is scanned by label_end
-AFTER_COLON = re.compile(r"[ \t]*(?:\r?\n[ \t]*)?")
-BLANK_AFTER = re.compile(r"[ \t\r]*")
-DEFINITION_ANGLE = re.compile(r"<([^<>\n]*)>")
-DEFINITION_BARE = re.compile(r"[^ \t\r\n]+")
-HTML_TAG_OPEN = re.compile(r"<([A-Za-z][A-Za-z0-9-]*)")
-HTML_TAG_END = re.compile(r"[ \t\r\n\x0b\x0c>/]")
-HTML_SPACE = re.compile(r"[ \t\r\n\x0b\x0c]*")
-HTML_ATTRIBUTE = re.compile(r"""([^\x00-\x20\x7f"'<>/=]+)""")
-HTML_EQUALS = re.compile(r"[ \t\r\n\x0b\x0c]*=[ \t\r\n\x0b\x0c]*")
-HTML_UNQUOTED = re.compile(r"""[^\x00-\x20\x7f"'=<>\x60]+""")
-HTML_LINK_ATTRIBUTES = frozenset({"href", "src"})
-HTML_OTHER_ATTRIBUTES = frozenset({"srcset", "poster", "action", "formaction", "background", "cite", "longdesc",
-                                   "usemap", "ping", "manifest", "codebase", "data", "xlink:href"})
-
-
-def scan_link_destination(text, at):
-    """Decode the destination after "](" (text[at:] follows it): (destination, None) or (None, reason).
-
-    One forward scan. The angle form stops at "<", ">" or a line end. The bare form stops at whitespace and
-    decodes balanced parentheses (at most MAX_NESTING deep, so a scan started by one "](" passes at most that many
-    later ones) and backslash escapes of ASCII punctuation (any other backslash is literal); an unbalanced
-    parenthesis or an unclosed form is reported, never guessed. Work is bounded per start, so the whole text is scanned in linear time."""
-    size = len(text)
-    at = SKIP_SPACE.match(text, at).end()
-    if at >= size:
-        return None, UNSUPPORTED_DESTINATION
-    if text[at] == "<":
-        end = ANGLE_RUN.match(text, at + 1).end()
-        if end >= size or text[end] != ">":
-            return None, UNSUPPORTED_DESTINATION
-        destination, after = text[at + 1:end], text[end + 1:end + 2]
-    else:
-        parts, end, depth = [], at, 0
-        while True:
-            run = BARE_RUN.match(text, end)
-            parts.append(run[0])
-            end = run.end()
-            char = text[end:end + 1]
-            following = text[end + 1:end + 2]
-            if char == "(":
-                depth += 1
-                if depth > MAX_NESTING:
-                    return None, UNSUPPORTED_DESTINATION
-                parts.append(char)
-            elif char == ")" and depth:
-                depth -= 1
-                parts.append(char)
-            elif char == "\\":
-                # A backslash escapes ASCII punctuation; before anything else it is a literal backslash.
-                if following and following in string.punctuation:
-                    parts.append(following)
-                    end += 1
-                else:
-                    parts.append(char)
-            else:
-                break
-            end += 1
-        if depth:
-            return None, UNSUPPORTED_DESTINATION
-        destination, after = "".join(parts), text[end:end + 1]
-    if after == ")" or (after and after in ASCII_SPACE):
-        return destination, None
-    return None, UNSUPPORTED_DESTINATION
-
-
-def label_end(text, at):
-    """Index of the "]" that closes a link label opened just before text[at], or -1.
-
-    The label may span lines (never a blank one) and may hold an escaped bracket; an unescaped "[" cannot be in it.
-    One forward scan that stops at the next unescaped bracket, so scans started at later lines never overlap."""
-    size, position = len(text), at
-    while position < size:
-        char = text[position]
-        if char == "\\" and text[position + 1:position + 2] and text[position + 1] in string.punctuation:
-            position += 2
-            continue
-        if char == "]":
-            return position
-        if char == "[":
-            return -1
-        if char == "\n":
-            blank = BLANK_AFTER.match(text, position + 1)
-            if blank.end() >= size or text[blank.end()] == "\n":
-                return -1
-        position += 1
-    return -1
-
-
-def definition_starts(text):
-    """Where the destination part of each reference definition begins (just after "]:" and its separator): a
-    single-line label as before, plus labels that span lines or hold an escaped bracket."""
-    starts = {match.end() for match in DEFINITION.finditer(text)}
-    for match in DEFINITION_OPEN.finditer(text):
-        end = label_end(text, match.end())
-        if end > match.end() and text[end + 1:end + 2] == ":":
-            starts.add(AFTER_COLON.match(text, end + 2).end())
-    return sorted(starts)
-
-
-def definition_destinations(text, note):
-    for start in definition_starts(text):
-        first = text[start:start + 1]
-        if not first or first in ASCII_SPACE:
-            continue  # "[label]:" with nothing after it is not a definition
-        if first == "<":
-            angle = DEFINITION_ANGLE.match(text, start)
-            if angle is None:
-                note(UNSUPPORTED_DESTINATION)
-            else:
-                yield angle[1]
-        elif first == ">":
-            note(UNSUPPORTED_DESTINATION)  # a definition continued inside a block quote
-        else:
-            yield DEFINITION_BARE.match(text, start)[0]
-
-
-def html_destinations(text, note):
-    # A read starts at each "<" plus a letter, overlapping reads included, so a malformed outer tag never consumes
-    # an inner one. A tag not closed by ">", an attribute not set off by whitespace, or a quoted value holding "<"
-    # or a line ending is reported: the rendered page may read it differently.
-    for opened in HTML_TAG_OPEN.finditer(text):
-        position = opened.end()
-        if not HTML_TAG_END.match(text, position):
-            continue  # "<name" followed by anything else (an angle destination, an autolink) is not an open tag
-        if opened[1].lower() == "base":
-            note("raw HTML base can change every link destination")
-        # HTML's tokenizer reads a "/" right after the tag name that is not "/>" as a separator before an attribute
-        separated = text[position:position + 1] == "/" and text[position + 1:position + 2] != ">"
-        position += separated
-        while True:
-            gap = HTML_SPACE.match(text, position).end()
-            char = text[gap:gap + 1]
-            if char == ">" or (char == "/" and text[gap + 1:gap + 2] == ">"):
-                break
-            attribute = HTML_ATTRIBUTE.match(text, gap) if char and (gap > position or separated) else None
-            separated = False
-            if attribute is None:
-                note(UNSUPPORTED_HTML)  # unclosed, a stray character, or no whitespace before the attribute
-                break
-            position, value = attribute.end(), None
-            equals = HTML_EQUALS.match(text, position)
-            if equals:
-                at = equals.end()
-                quote = text[at:at + 1]
-                if quote and quote in "\"'":
-                    close = text.find(quote, at + 1)
-                    if close < 0:
-                        note(UNSUPPORTED_HTML)
-                        break
-                    value, position = text[at + 1:close], close + 1
-                    if "<" in value or "\n" in value or "\r" in value:
-                        note(UNSUPPORTED_HTML)
-                else:
-                    unquoted = HTML_UNQUOTED.match(text, at)
-                    if unquoted is None:
-                        note(UNSUPPORTED_HTML)
-                        break
-                    value, position = unquoted[0], unquoted.end()
-            name = attribute[1].lower()
-            if name in HTML_OTHER_ATTRIBUTES:
-                note(UNSUPPORTED_HTML)
-            elif name in HTML_LINK_ATTRIBUTES and value is not None:
-                if "&" in value:
-                    note(UNSUPPORTED_HTML)
-                else:
-                    yield value
-
-
-FENCE_OPEN = re.compile(r"( {0,3})(`{3,}|~{3,})(.*)\Z")
-BACKTICK_RUN = re.compile(r"`+")
-FOOTNOTE_LABEL = re.compile(r"\[\^[^\]\s]+\]")
-
-
-def blank(text):
-    return re.sub(r"[^\n\r]", " ", text)
-
-
-def blank_code_spans(block):
-    """One paragraph with each code span blanked: a backtick run closed by a later run of exactly the same length;
-    an unmatched run, or a backslash-escaped first backtick, is literal."""
-    pieces, position, search = [], 0, 0
-    while True:
-        start = BACKTICK_RUN.search(block, search)
-        if start is None:
-            break
-        if start.start() > 0 and block[start.start() - 1] == "\\":
-            search = start.start() + 1
-            continue
-        width = start.end() - start.start()
-        end = next((m for m in BACKTICK_RUN.finditer(block, start.end()) if m.end() - m.start() == width), None)
-        if end is None:
-            search = start.end()
-            continue
-        pieces += [block[position:start.start()], blank(block[start.start():end.end()])]
-        position = search = end.end()
-    return "".join(pieces) + block[position:]
-
-
-def mask_code(text):
-    """The text with fenced code blocks and code spans blanked (newlines kept), per CommonMark: markup inside code
-    is literal, so a link, tag or reference there is never a destination. A fence closes on a line of the same mark,
-    at least as long, with nothing after it, or runs to the end of the text."""
-    lines, fence = text.split("\n"), None
-    for number, line in enumerate(lines):
-        match = FENCE_OPEN.match(line.rstrip("\r"))
-        if fence is not None:
-            if match and match[2][0] == fence[0] and len(match[2]) >= len(fence) and not match[3].strip():
-                fence = None
-            lines[number] = blank(line)
-        elif match and not (match[2][0] == "`" and "`" in match[3]):
-            fence = match[2]
-            lines[number] = blank(line)
-    out, paragraph = [], []
-    for line in (*lines, ""):
-        if line.strip():
-            paragraph.append(line)
-            continue
-        if paragraph:
-            out.append(blank_code_spans("\n".join(paragraph)))
-            paragraph = []
-        out.append(line)
-    return "\n".join(out[:-1])
-
-
-def link_destinations(text, note):
-    """Every destination in the text: each literal "](", each reference definition (used or not), each HTML href or
-    src. Fenced code and code spans are literal text (CommonMark) and skipped; comments and image alt text are
-    included: this is lint, not rendering."""
-    # GFM footnotes ("[^id]" references and "[^id]: text" definitions) are not links.
-    text = FOOTNOTE_LABEL.sub(lambda match: blank(match[0]), mask_code(text))
-    for match in INLINE_OPEN.finditer(text):
-        destination, reason = scan_link_destination(text, match.end())
-        if destination is None:
-            note(reason)
-        else:
-            yield destination
-    yield from definition_destinations(text, note)
-    yield from html_destinations(text, note)
-
-
-def plain_paragraph_line(line):
-    """True for a line that, alone, is a plain one-line paragraph (not a list row, quote, heading, HTML, fence,
-    rule, table row, reference or indented code)."""
-    stripped = line.strip()
-    indent = line[:len(line) - len(line.lstrip(" \t"))]
-    return bool(stripped) and "\t" not in indent and len(indent) <= 3 and stripped[0] not in "#>|<[`~" \
-        and not LIST_START.match(stripped) and not RULE_ONLY.fullmatch(stripped)
-
-
 def emphasis_free(title):
     """The heading text the renderer slugs, or None when underscores may be emphasis it removes: underscores inside
     a word stay (the slug keeps them); a title wholly wrapped in one or two underscore marks loses them."""
@@ -967,76 +724,789 @@ def emphasis_free(title):
     return wrapped[2] if wrapped and "_" not in wrapped[2] else None
 
 
-def anchor_evidence(text):
-    """What a Markdown page proves about its own anchors: (set of anchors, uncertain).
+# --- the closed Markdown reader: one grammar G, UNKNOWN by default (ai3/C1a-S03V2, DESIGN-S03-v2 section 2) ------
+#
+# Construction rule: every branch of the line classifier and of the inline tokenizer either emits a named
+# production of G or raises Unmodelled(class); there is no `continue` past an unrecognized form and no `else: prose`.
+# What is closed is the opener set. The only complements are T1 (text that is not an opener) and the known-HTML-element
+# list below (A4/A5); both are pinned constants. The first byte G cannot place stops the reading for good.
 
-    A simple ATX or setext heading has the renderer's known slug; a standalone <a id> or <a name> line outside a
-    fence is explicit. A heading with markup, or a slug shared by two headings, makes the page uncertain, and a
-    shared slug is proven for nobody. An id written inside prose, code or a fence proves nothing."""
-    ids, seen, uncertain = set(), {}, False
-    paragraph, comment, block = [], False, False
-    for line in prose_lines(text):
-        if comment:  # a comment renders nothing: its lines prove nothing
-            comment = "-->" not in line
-            continue
-        opens = line.find("<!--")
-        if opens >= 0:
-            uncertain, paragraph, block = True, [], False
-            comment = "-->" not in line[opens + 4:]
-            continue
-        bare = line.strip()
-        if not bare:
-            paragraph, block = [], False
-            continue
-        if block:  # an HTML block runs to the next blank line and renders no Markdown heading
-            continue
-        explicit = STANDALONE_ANCHOR.fullmatch(line)
-        if explicit:
-            ids.add(explicit[1] or explicit[2])
-            paragraph = []
-            continue
-        if HTML_BLOCK_START.match(line):
-            uncertain, paragraph, block = True, [], True
-            continue
-        opening = ATX_OPEN.match(line)
-        title = ""
-        if opening:
-            title = line[opening.end():].strip()
-            closing = title.rstrip("#")
-            if closing != title and (not closing or closing[-1] in " \t"):
-                title = closing.strip()
-            paragraph = []
-        elif (not bare.strip("=") or not bare.strip("-")) and len(line) - len(line.lstrip(" ")) <= 3:
-            # A setext underline titles only a one-line plain paragraph; below a longer or non-plain one the
-            # renderer's title is not modelled, so the page is uncertain and proves nothing from it.
-            if paragraph and len(paragraph) == 1 and plain_paragraph_line(paragraph[0]):
-                title = paragraph[0].strip()
-            elif paragraph:
-                uncertain = True
-            paragraph = []
+MARKDOWN_WORK_LIMIT = 50_000_000  # characters inspected per reading; past it the reading stops (work-limit), never passes
+TRIGGER = re.compile(r"www\.|://|mailto:|xmpp:|tel:|@", re.I)  # the pinned extended-autolink trigger list
+ANCHOR_TAG = re.compile(r"""<a (?:id|name)="([A-Za-z0-9_.:-]+)"></a>""")
+ANGLE_AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20<>]*>")
+EMAIL_AUTOLINK = re.compile(r"<[A-Za-z0-9.!#$%&'*+/=?^_`{|}\x7e-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+                            r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*>")
+BARE_TAG = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9-]*)(\s*/)?>")
+BARE_ATTRIBUTE_TAG = re.compile(r"<([A-Za-z][A-Za-z0-9-]*)(?:[ \t\n]+[A-Za-z_:][A-Za-z0-9_.:-]*)+[ \t\n]*/?>")
+BARE_DESTINATION = re.compile(r"[A-Za-z0-9._\x7e/#%+=,;:@?!$*'-]*")
+EXTERNAL_DESTINATION = re.compile(r"[A-Za-z0-9._\x7e/#%+=,;:@?!$*'&-]*")
+HTML_TYPE1 = re.compile(r"<(?:pre|script|style|textarea)(?:[\s>]|$)", re.I)
+HTML_TYPE6 = frozenset("""address article aside base basefont blockquote body caption center col colgroup dd details
+dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe
+legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot
+th thead title tr track ul""".split())
+KNOWN_HTML_ELEMENTS = frozenset("""a abbr acronym address applet area article aside audio b base basefont bdi bdo bgsound
+big blink blockquote body br button canvas caption center cite code col colgroup data datalist dd del details dfn dialog
+dir div dl dt em embed fieldset figcaption figure font footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr
+html i iframe image img input ins isindex kbd keygen label legend li link listing main map mark marquee math menu menuitem
+meta meter multicol nav nextid nobr noembed noframes noscript object ol optgroup option output p param picture plaintext
+pre progress q rb rp rt rtc ruby s samp script search section select slot small source spacer span strike strong style sub
+summary sup svg table tbody td template textarea tfoot th thead time title tr track tt u ul var video wbr xmp""".split())
+SAFE_PHRASING = frozenset("b i em strong code kbd sub sup small mark s u samp var del ins span br".split())
+TAG_NAME = re.compile(r"</?([A-Za-z][A-Za-z0-9-]*)")
+TAG_ALONE = re.compile(r"""</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*"""
+                       r"""\s*/?>\s*$""")
+HTML_BLOCK6 = re.compile(r"</?[A-Za-z0-9]+(?:[ \t>]|/>|\Z)")
+FENCE_LINE = re.compile(r"(`{3,}|\x7e{3,})(.*)$")
+TAB_AFTER_MARKER = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)]|>) *\t")
+EMPTY_MARKER = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]*\Z")
+ATX_BEGIN = re.compile(r"#{1,6}(?:[ \t]|$)")
+THEMATIC = re.compile(r"(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+LIST_MARKER = re.compile(r"([-*+]|([0-9]{1,9})[.)])( +|$)")
+TABLE_DELIMITER = re.compile(r"\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
+TASK_BOX = re.compile(r"\[[ xX]\] ")
+EMOJI_CODE = re.compile(r":[a-z0-9_+-]+:")
+DETAILS_LINE = re.compile(r"<details>|</details>|<summary>[^<>\[\]`&\\]*</summary>")
+ENTITY = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+DEFINITION_START = re.compile(r"\[(?:[^\]\\]|\\.)*\]:", re.S)
+DEFINITION_UNCLOSED = re.compile(r"\[(?:[^\]\\]|\\.)*\Z")
+NEWLINE = chr(10)
+CONTROL_CHARACTER = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+CODE_RUN = re.compile(r"`+")
+ESCAPABLE = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}\x7e"
+
+
+MATH_SPAN = re.compile(r"\$(?!\s)(?:[^\n]*\n)*?[^\n]*?(?<!\s)\$(?!\d)")
+
+
+class Unmodelled(Exception):
+    """A construct G does not place: the reading stops here. `line` is None until the reader knows where."""
+
+    def __init__(self, cls, line=None):
+        super().__init__(cls)
+        self.cls = cls
+        self.line = line
+
+
+class MdLink(SimpleNamespace):
+    """kind: link, image or clickable-image (the destination of a link whose label holds one image)."""
+
+
+class Reading:
+    """What the closed grammar read of one Markdown file. Everything here comes from blocks that closed before the
+    stop; `complete` is True only when the reading reached the end of the file."""
+
+    def __init__(self):
+        self.links = []          # MdLink(kind, destination, label, line)
+        self.anchors = []        # (kind "id" or "slug", value, line)
+        self.tables = []         # one list of rows (lists of cell texts) per closed table
+        self.visible_text = []   # source lines of closed paragraphs, headings, list items and table rows
+        self.stop = None         # None, or (line, class)
+        self.complete = False
+        self.work = 0            # characters inspected: deterministic, linear in the input
+
+    def routes(self):
+        """Destinations of the plain links with a non-empty label (never images or clickable images)."""
+        return [link.destination for link in self.links if link.kind == "link" and link.label.strip()]
+
+    def anchor_state(self, fragment):
+        """"proven", "absent" (the reading is complete and the fragment is not there), "dup" (a duplicate slug),
+        "unslugged" (a heading on the page has no modelled slug) or "unknown" (the reading stopped before the end and
+        the fragment is not in the part read)."""
+        ids = {value for kind, value, _line in self.anchors if kind == "id"}
+        slugs = {}
+        for kind, value, _line in self.anchors:
+            if kind == "slug":
+                slugs[value] = slugs.get(value, 0) + 1
+        if fragment in ids or slugs.get(fragment) == 1:
+            return "proven"
+        if any(kind == "unslugged" for kind, _value, _line in self.anchors):
+            return "unslugged"  # a heading G cannot slug may be the one the fragment names
+        shared = {value for value, count in slugs.items() if count > 1}
+        if fragment in shared or any(re.fullmatch(re.escape(value) + r"-[0-9]+", fragment) for value in shared):
+            return "dup"
+        return "absent" if self.complete else "unknown"
+
+
+def stop_text(reading):
+    """The one UNKNOWN row text for an incomplete reading: the line and the class, never the line's text."""
+    return f"Markdown reader stopped at line {reading.stop[0]}: {reading.stop[1]}"
+
+
+SPAN_MARK = "\x02"  # stands for one code span while emphasis is resolved (control characters never reach a title)
+
+
+def heading_slug_of(title):
+    """GitHub's slug of a heading title the reader already tokenized (no markup, entity, emoji or odd underscore).
+    Code spans keep their text and are never emphasis; a code span written with a longer run or with a padded edge is
+    not modelled."""
+    spans = []
+
+    def keep(found):
+        content = found[2]
+        if len(found[1]) > 1 or content[:1] == " " or content[-1:] == " ":
+            raise Unmodelled("heading-code-span")
+        spans.append(content)
+        return SPAN_MARK
+
+    text = re.sub(r"(`+)([^`]*)\1", keep, title) if "`" in title else title
+    text = re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", text)
+    free = emphasis_free(text)
+    pieces = (free if free is not None else text).split(SPAN_MARK)
+    text = "".join(piece + (spans[at] if at < len(spans) else "") for at, piece in enumerate(pieces))
+    return re.sub(r"[^\w\- ]", "", text.lower().strip()).replace(" ", "-")
+
+
+def table_cells(row):
+    """The cells of one GFM table row: split at unescaped pipes; an escaped pipe is a literal pipe in the cell."""
+    text = row.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|") and not text.endswith("\\|"):
+        text = text[:-1]
+    cells, current, at = [], [], 0
+    while at < len(text):
+        if text[at] == "\\" and text[at + 1:at + 2] == "|":
+            current.append("|")
+            at += 2
+        elif text[at] == "|":
+            cells.append("".join(current))
+            current = []
+            at += 1
         else:
-            paragraph.append(line)
-            continue
-        if not title:
-            continue
-        if HEADING_MARKUP.search(title):
-            uncertain = True
-            continue
-        title = emphasis_free(title)
-        if title is None:
-            uncertain = True
-            continue
-        slug = re.sub(r"[^\w\- ]", "", title.lower().strip()).replace(" ", "-")
-        if slug:
-            seen[slug] = seen.get(slug, 0) + 1
-    uncertain = uncertain or any(count > 1 for count in seen.values())
-    return frozenset(ids | {slug for slug, count in seen.items() if count == 1}), uncertain
+            current.append(text[at])
+            at += 1
+    cells.append("".join(current))
+    return cells
+
+
+class MarkdownReader:
+    def __init__(self, text):
+        self.text = text
+        self.reading = Reading()
+        self.line = 1
+        self.work = 0
+        self.para = None      # (kind, [lines], first line number, visible prefix such as a list marker)
+        self.hidden = []      # spans of the last inline unit that render nothing (A3 anchors, A4/A5 tags, A6 comments)
+        self.table = None     # {"count": columns, "rows": [cell lists], "line": first line}
+        self.fence = None     # (character, length, content column)
+        self.comment = None   # line where an open multi-line comment began
+        self.details = False
+        self.lists = []       # content columns of the open list items
+        self.list_marks = []  # (marker column, kind) of each open item: a sibling item at the same column continues its list
+        self.quote = False
+        self.skip_row = False
+
+    # -- accounting -----------------------------------------------------------------------------------------
+    def tick(self, count=1):
+        self.work += count
+        if self.work > MARKDOWN_WORK_LIMIT:
+            raise Unmodelled("work-limit")
+
+    # -- inline tokenizer (T1-T8, A3-A6) ----------------------------------------------------------------------
+    def inline(self, unit):
+        """Tokenize one inline unit (paragraph, heading title or table cell) into (kind, destination, label) tokens;
+        raises Unmodelled at the first thing G does not place. Returns (tokens, shape) where shape marks non-text."""
+        runs = {}
+        for run in CODE_RUN.finditer(unit):
+            runs.setdefault(run.end() - run.start(), []).append(run.start())
+        self.tick(len(unit))
+        if "$" in unit:
+            self.math_fault(unit)
+        self.hidden = []
+        tokens, shape = [], []
+        at, size = 0, len(unit)
+        while at < size:
+            char = unit[at]
+            if char == "`":
+                at = self.code_span(unit, at, runs)
+                shape.append("\x01")
+            elif char == "\\":
+                following = unit[at + 1:at + 2]
+                at += 2 if following and following in ESCAPABLE else 1
+                shape.append("e")
+            elif char == "!" and unit[at + 1:at + 2] == "[":
+                at = self.bracket(unit, at + 1, tokens, runs, image=True)
+                shape.append("\x01")
+            elif char == "[":
+                at = self.bracket(unit, at, tokens, runs)
+                shape.append("\x01")
+            elif char == "<":
+                after = self.angle(unit, at, tokens)
+                shape.append("<" if after == at + 1 else "\x01")
+                at = after
+            else:
+                shape.append(char)
+                at += 1
+        flat = "".join(shape)
+        for word in re.split("[ \t" + NEWLINE + "]+", flat):  # ASCII whitespace only: NBSP, U+0085 and U+2028 stay inside the word
+            found = TRIGGER.search(word)
+            if found and "\x01" in word[found.start():]:
+                raise Unmodelled("autolink-adjacent")
+        return tokens, flat
+
+    def math_fault(self, unit):
+        """Markdig (advanced extensions) and GitHub render `$$` blocks and `$..$` spans as math, so a link or heading
+        inside them is no link or heading: G does not model math, it stops. A lone `$5 ... $6` price stays text."""
+        masked = re.sub(r"(`+).*?\1|\\.", lambda found: " " * len(found[0]), unit, flags=re.S)
+        if re.search(r"^[ \t>]*\$\$", masked, re.M):
+            raise Unmodelled("math-block")
+        if MATH_SPAN.search(masked):
+            raise Unmodelled("math-inline")
+
+    def stripped(self, unit):
+        """The unit without the spans the last inline() call found hidden (they render nothing)."""
+        pieces, last = [], 0
+        for begin, end in self.hidden:
+            pieces.append(unit[last:begin])
+            last = end
+        pieces.append(unit[last:])
+        return "".join(pieces)
+
+    def code_span(self, unit, at, runs):
+        end = at
+        while end < len(unit) and unit[end] == "`":
+            end += 1
+        width = end - at
+        starts = runs.get(width, [])
+        place = bisect_left(starts, end)
+        self.tick(1)
+        if place == len(starts):
+            raise Unmodelled("unmatched-backtick")
+        return starts[place] + width
+
+    def angle(self, unit, at, tokens):
+        """`<` at unit[at]: the index after the token it opens, or after a literal `<` (T8)."""
+        following = unit[at + 1:at + 2]
+        if not following or not (following.isalpha() or following in "/!?"):
+            return at + 1
+        found = ANCHOR_TAG.match(unit, at)
+        if found:
+            tokens.append(("anchor", found[1], ""))
+            self.hidden.append((at, found.end()))
+            return found.end()
+        found = ANGLE_AUTOLINK.match(unit, at) or EMAIL_AUTOLINK.match(unit, at)
+        if found:
+            return found.end()
+        found = BARE_TAG.match(unit, at)
+        if found and (found[2].lower() in SAFE_PHRASING or found[2].lower() not in KNOWN_HTML_ELEMENTS):
+            self.hidden.append((at, found.end()))
+            return found.end()
+        found = BARE_ATTRIBUTE_TAG.match(unit, at)
+        if found and found[1].lower() not in KNOWN_HTML_ELEMENTS:
+            self.hidden.append((at, found.end()))
+            return found.end()
+        if unit.startswith("<!--", at):
+            close = unit.find("-->", at + 4)
+            if not unit.startswith(("<!-->", "<!--->"), at) and close > 0:
+                self.hidden.append((at, close + 3))
+                return close + 3
+            raise Unmodelled("inline-comment")
+        name = TAG_NAME.match(unit, at)
+        raise Unmodelled("inline-html:" + (name[1].lower() if name else unit[at:at + 2]))
+
+    def bracket(self, unit, at, tokens, runs, image=False):
+        """`[` at unit[at] (after the `!` of an image): T4 link, T5 image or T6 literal; the index after it."""
+        probe, size = at + 1, len(unit)
+        inner = None
+        while True:
+            self.tick(1)
+            if probe >= size:
+                raise Unmodelled("unclosed-bracket")
+            char = unit[probe]
+            if char == "`":
+                probe = self.code_span(unit, probe, runs)
+            elif char == "\\":
+                probe += 2
+            elif char == "\n" and unit[probe + 1:probe + 2] == "\n":
+                raise Unmodelled("unclosed-bracket")
+            elif char == "!" and unit[probe + 1:probe + 2] == "[" and not image and inner is None:
+                sub = []
+                probe = self.bracket(unit, probe + 1, sub, runs, image=True)
+                if not sub or sub[-1][0] != "image":
+                    raise Unmodelled("nested-bracket")
+                inner = sub[-1]
+            elif char == "[":
+                raise Unmodelled("nested-bracket")
+            elif char == "]":
+                break
+            elif char == "<":
+                raise Unmodelled("html-in-label")
+            else:
+                probe += 1
+        label = unit[at + 1:probe]
+        if TRIGGER.search(label):
+            raise Unmodelled("autolink-in-label")
+        following = unit[probe + 1:probe + 2]
+        if following == "(":
+            cursor = probe + 2
+            if unit[cursor:cursor + 1] == "<":
+                end = unit.find(">", cursor)
+                self.tick(max(end - cursor, 1) if end >= 0 else size - cursor)
+                if end < 0 or any(c in unit[cursor + 1:end] for c in "<\\\n&"):
+                    raise Unmodelled("dest-angle-odd")
+                destination, cursor = unit[cursor + 1:end], end + 1
+            else:
+                found = BARE_DESTINATION.match(unit, cursor)
+                destination, cursor = found[0], found.end()
+            spaces = cursor
+            while spaces < size and unit[spaces] in " \t":
+                spaces += 1
+            if spaces > cursor and unit[spaces:spaces + 1] == ")":
+                cursor = spaces
+            if unit[cursor:cursor + 1] == " " and unit[cursor + 1:cursor + 2] in ("\"", "'", "("):
+                raise Unmodelled("link-title")
+            if unit[cursor:cursor + 1] == "&" and re.match(r"https?://", unit[probe + 2:cursor]):
+                found = EXTERNAL_DESTINATION.match(unit, cursor)
+                cursor = found.end()
+                destination = unit[probe + 2:cursor]
+            if unit[cursor:cursor + 1] != ")":
+                raise Unmodelled("dest-" + self.destination_fault(unit[cursor:cursor + 1]))
+            if inner is not None:
+                tokens.append(inner)
+                tokens.append(("clickable-image", destination, label))
+            else:
+                tokens.append(("image" if image else "link", destination, label))
+            return cursor + 1
+        if following == "[":
+            raise Unmodelled("reference-link")
+        if image:
+            raise Unmodelled("image-literal")
+        if inner is not None:
+            raise Unmodelled("image-in-literal-bracket")
+        return probe + 1  # T6: literal brackets (G has no definitions, so no later line can turn them into a link)
+
+    @staticmethod
+    def destination_fault(char):
+        if char == "(":
+            return "paren"
+        if char and char in " \t\n":
+            return "space"
+        if char == "\\":
+            return "backslash"
+        if char and ord(char) > 127:
+            return "nonascii"
+        if char == "&":
+            return "amp"
+        if char == "<":
+            return "lt"
+        return "punct" if char and char in "\"`[]{}|^" else "other"
+
+    def heading_text(self, title):
+        """Slug of an H-text title, or Unmodelled(heading-*) when its slug is not modelled."""
+        _tokens, flat = self.inline(title)
+        if re.search(r"[{}]", title):
+            # Markdig's generic attributes drop a trailing `{...}` from the title, even one written inside a code span
+            # (`## Use `{name}`` renders slug `use-`), so any brace in a heading title stops the reading.
+            raise Unmodelled("heading-brace")
+        if "\x01" in flat and re.search(r"[\[<!]", title.replace("`", "")):
+            raise Unmodelled("heading-markup")
+        plain = re.sub(r"`[^`]*`", "", title)
+        if ENTITY.search(plain):
+            raise Unmodelled("heading-entity")
+        if TRIGGER.search(flat.replace("\x01", "")):
+            raise Unmodelled("heading-autolink")
+        if EMOJI_CODE.search(title):
+            raise Unmodelled("heading-emoji")
+        if any(unicodedata.category(char).startswith("M") for char in title):
+            raise Unmodelled("heading-combining")
+        bare = re.sub(r"\\[!-/:-@\[-`{-~]", "", plain)
+        if "_" in bare and emphasis_free(bare) is None:
+            raise Unmodelled("heading-underscore")
+        for char in title:  # GitHub keeps connector punctuation and lowercases letters its own way: no guessed slug
+            if (unicodedata.category(char) == "Pc" and char != "_") or len(char.lower()) != 1:
+                return None
+        return heading_slug_of(title)
+
+    # -- block commits (only closed blocks reach the Reading) ---------------------------------------------------
+    def commit_unit(self, tokens, line):
+        for kind, destination, label in tokens:
+            if kind == "anchor":
+                self.reading.anchors.append(("id", destination, line))
+            else:
+                self.reading.links.append(MdLink(kind=kind, destination=destination, label=label, line=line))
+
+    def close_paragraph(self):
+        if self.para is None:
+            return
+        kind, lines, first, prefix = self.para
+        self.para = None
+        text = "\n".join(lines)
+        if DEFINITION_START.match(text):
+            raise Unmodelled("reference-definition", first)
+        try:
+            tokens, _flat = self.inline(text)
+        except Unmodelled as stop:
+            stop.line = stop.line or first
+            raise
+        if kind == "list" and any(token[0] == "link" and token[2] in ("x", "X", " ") for token in tokens):
+            # Markdig turns a `[x]`, `[X]` or `[ ]` anywhere in a list item into a checkbox and drops the link after it;
+            # GFM keeps the link unless the box starts the item and a space follows: a disagreement shrinks G.
+            raise Unmodelled("task-box-label", first)
+        self.commit_unit(tokens, first)
+        shown = self.stripped(text).split("\n")
+        shown[0] = prefix + shown[0]
+        self.reading.visible_text.extend(shown)
+
+    def close_table(self):
+        table, self.table = self.table, None
+        if table is None:
+            return
+        pending, rows = [], []
+        try:
+            for row in table["rows"]:
+                shown = []
+                for cell in row[:table["count"]]:
+                    tokens, _flat = self.inline(cell.strip())
+                    pending.append(tokens)
+                    shown.append(self.stripped(cell.strip()).strip())
+                rows.append(shown)
+        except Unmodelled as stop:
+            stop.line = stop.line or table["line"]
+            raise
+        for tokens in pending:
+            self.commit_unit(tokens, table["line"])
+        self.reading.tables.append(rows)
+        self.reading.visible_text.extend("| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |" for row in rows)
+
+    def close_blocks(self):
+        self.close_paragraph()
+        self.close_table()
+
+    def add_heading(self, title, raw):
+        slug = self.heading_text(title)
+        if slug is None:
+            self.reading.anchors.append(("unslugged", "", self.line))
+        elif slug:
+            self.reading.anchors.append(("slug", slug, self.line))
+        self.reading.visible_text.append(raw)
+
+    # -- the line classifier (B1-B10, A1, A2) ----------------------------------------------------------------
+    @staticmethod
+    def block_start(body, paragraph_open):
+        found = FENCE_LINE.match(body)
+        if found and not (found[1][0] == "`" and "`" in found[2]):
+            return "fence"
+        if ATX_BEGIN.match(body):
+            return "atx"
+        if body.startswith(">"):
+            return "quote"
+        if THEMATIC.match(body):
+            return "rule"
+        marker = LIST_MARKER.match(body)
+        if marker and marker[3]:
+            if not paragraph_open or not marker[2] or int(marker[2]) == 1:
+                return "list"
+            raise Unmodelled("list-interrupt")  # an ordered marker other than 1 cannot interrupt a paragraph, and is no text
+        if body.startswith("<"):
+            if body.startswith("<!--") or HTML_TYPE1.match(body) or body.startswith(("<?", "<!")):
+                return "html"
+            name = TAG_NAME.match(body)
+            if name and name[1].lower() in HTML_TYPE6 and HTML_BLOCK6.match(body):
+                return "html"
+            if name and not paragraph_open and TAG_ALONE.match(body):
+                return "html"
+        return None
+
+    def read(self):
+        lines = self.text.split("\n")
+        if self.text.endswith("\n"):
+            lines.pop()
+        lines = [line[:-1] if line.endswith("\r") else line for line in lines]
+        try:
+            if lines and lines[0].strip() == "---":
+                raise Unmodelled("front-matter", 1)
+            for number, raw in enumerate(lines):
+                self.line = number + 1
+                if self.skip_row:
+                    self.skip_row = False
+                    self.delimiter_row(raw)  # the delimiter row of the table whose header step() just read
+                    continue
+                self.step(raw, lines, number)
+            self.line = len(lines) or 1
+            self.close_blocks()
+            if self.comment is not None:
+                raise Unmodelled("comment-unclosed", self.comment)
+            self.reading.complete = True
+        except Unmodelled as stop:
+            self.reading.stop = (stop.line or self.line, stop.cls)
+            self.reading.complete = False
+        self.reading.work = self.work
+        return self.reading
+
+    def delimiter_row(self, raw):
+        """The delimiter row of a table passes the same line checks as any line, at the header's own (top-level) place."""
+        self.tick(len(raw) + 1)
+        if "\r" in raw:
+            raise Unmodelled("bare-cr")
+        if CONTROL_CHARACTER.search(raw):
+            raise Unmodelled("control-char")
+        lead = raw[:len(raw) - len(raw.lstrip(" \t"))]
+        if "\t" in lead:
+            raise Unmodelled("tab-indent")
+        candidate = raw.strip(" \t")
+        if len(lead) >= 4 or not ("-" in candidate and TABLE_DELIMITER.match(candidate)):
+            raise Unmodelled("table-delimiter")
+        if len(table_cells(candidate)) != self.table["count"]:
+            raise Unmodelled("table-mismatch")
+
+    @staticmethod
+    def marker_kind(marker):
+        return ("ordered", marker[1][-1]) if marker[2] else ("bullet", marker[1])
+
+    def sibling_item(self, body, indent):
+        """True when `body` is a list marker at the column and of the kind of an open item: it continues that list."""
+        marker = LIST_MARKER.match(body)
+        return bool(marker and marker[3] and (indent, self.marker_kind(marker)) in self.list_marks)
+
+    @staticmethod
+    def guard_table(body):
+        """A delimiter row after a container's paragraph line is a table GFM opens and Markdig reads differently."""
+        if "|" in body and "-" in body and TABLE_DELIMITER.match(body.strip(" \t")):
+            raise Unmodelled("table-in-container")
+
+    def step(self, raw, lines, number):
+        self.tick(len(raw) + 1)
+        if "\r" in raw:
+            raise Unmodelled("bare-cr")
+        if CONTROL_CHARACTER.search(raw):
+            raise Unmodelled("control-char")
+        if raw.startswith("\ufeff"):
+            raise Unmodelled("bom")
+        if raw.strip() == "" and raw.strip(" \t") != "":
+            raise Unmodelled("unicode-space")  # only spaces and tabs make a blank line
+        if self.fence:
+            character, length, column = self.fence
+            indent = len(raw) - len(raw.lstrip(" "))
+            if column and raw.strip(" \t") and indent < column:
+                raise Unmodelled("fence-in-list-dedent")
+            if re.match(r" {0,3}" + re.escape(character) + "{" + str(length) + r",}[ \t]*\Z", raw[column:]):
+                self.fence = None
+            return
+        if self.comment is not None:
+            close = raw.find("-->")
+            if close >= 0:
+                if raw[close + 3:].strip(" \t"):
+                    raise Unmodelled("comment-close-trailing")
+                self.comment = None
+            return
+        if not raw.strip(" \t"):
+            self.close_blocks()
+            self.quote = False
+            self.details = False
+            return
+        if self.details and not DETAILS_LINE.fullmatch(raw.strip(" \t")):
+            raise Unmodelled("details-block-content")  # a type-6 block runs to the blank line: raw HTML
+        lead = raw[:len(raw) - len(raw.lstrip(" \t"))]
+        if "\t" in lead:
+            raise Unmodelled("tab-indent")
+        indent = len(lead)
+        if TAB_AFTER_MARKER.match(raw.lstrip(" ")):
+            raise Unmodelled("tab-after-marker")  # a tab between a marker and its content shifts the column: not modelled
+        column = 0
+        sibling = bool(self.lists) and self.sibling_item(raw.lstrip(" "), indent)
+        if self.lists:
+            body0 = raw.lstrip(" ")
+            list_paragraph = self.para is not None and self.para[0] == "list"
+            if indent >= self.lists[-1]:
+                column = self.lists[-1]
+            else:
+                begin =self.block_start(body0, list_paragraph and not sibling)
+                if list_paragraph and begin is None:
+                    self.guard_table(body0)
+                    self.para[1].append(body0)  # lazy continuation of a list paragraph
+                    return
+                while self.lists and indent < self.lists[-1]:
+                    self.lists.pop()
+                    self.list_marks.pop()
+                column = self.lists[-1] if self.lists else 0
+        rest = raw[column:]
+        spaces = len(rest) - len(rest.lstrip(" "))
+        body = rest.lstrip(" ")
+        in_list = bool(self.lists) and column > 0
+        paragraph_open = self.para is not None
+        if spaces >= 4:
+            if paragraph_open:
+                self.guard_table(body)
+                self.para[1].append(body)
+                return
+            if in_list:
+                raise Unmodelled("indented-code-in-list")
+            self.close_table()
+            return  # indented code at the top level: inert
+        if self.quote and not body.startswith(">"):
+            if paragraph_open and self.block_start(body, True) is None:
+                self.guard_table(body)
+                self.para[1].append(body)
+                return
+            self.close_blocks()
+            self.quote = False
+            paragraph_open = False
+        begin = self.block_start(body, paragraph_open and not sibling)
+        if paragraph_open and re.fullmatch(r"=+[ \t]*|-+[ \t]*", body):
+            kind, buffer, first, _prefix = self.para
+            if kind != "top" or in_list:
+                raise Unmodelled("setext-in-container")
+            if len(buffer) != 1:
+                raise Unmodelled("setext-multiline")
+            self.para = None
+            self.add_heading(buffer[0].strip(), buffer[0])
+            return
+        if begin != "list" and EMPTY_MARKER.match(body):
+            raise Unmodelled("empty-list-item")
+        if begin == "fence":
+            if self.quote:
+                raise Unmodelled("fence-in-quote")
+            self.close_blocks()
+            found = FENCE_LINE.match(body)
+            self.fence = (found[1][0], len(found[1]), column)
+            return
+        if begin == "atx":
+            if in_list or self.quote:
+                raise Unmodelled("heading-in-container")
+            self.close_blocks()
+            title = body[len(body) - len(body.lstrip("#")):].strip(" \t")  # by hand: no backtracking regex
+            stripped = title.rstrip("#")
+            if stripped != title and (not stripped or stripped[-1] in " \t"):
+                title = stripped.strip(" \t")
+            self.add_heading(title, body)
+            return
+        if begin == "rule":
+            self.close_blocks()
+            return
+        if begin == "quote":
+            if in_list:
+                raise Unmodelled("quote-in-list")
+            depth, content = 0, body
+            while True:
+                depth += 1
+                content = content[1:]
+                if content.startswith("\t"):
+                    raise Unmodelled("tab-after-marker")
+                content = content[1:] if content.startswith(" ") else content
+                if content.startswith("\t"):
+                    raise Unmodelled("tab-after-marker")
+                if len(content) - len(content.lstrip(" ")) < 4 and content.lstrip(" ").startswith(">"):
+                    content = content.lstrip(" ")
+                    continue
+                break
+            if depth > 1:
+                raise Unmodelled("quote-nested")  # a level change is a new block: not modelled
+            if not self.quote:
+                self.close_blocks()
+            self.quote = True
+            if not content.strip(" \t"):
+                self.close_blocks()
+                return
+            indented = len(content) - len(content.lstrip(" "))
+            bare = content.lstrip(" ")
+            if indented >= 4 or self.block_start(bare, self.para is not None) or bare.startswith("|"):
+                raise Unmodelled("block-in-quote")
+            if self.para is None:
+                self.para = ("quote", [bare], self.line, "")
+            else:
+                self.guard_table(bare)
+                self.para[1].append(bare)
+            return
+        if begin == "html":
+            self.html_block(body, in_list)
+            return
+        if begin == "list":
+            marker = LIST_MARKER.match(body)
+            if len(marker[3]) > 4:
+                raise Unmodelled("list-indented-code")
+            self.close_blocks()
+            content = body[marker.end():]
+            if content.startswith("\t") or re.match(r"\[[ xX]\]\t", content):
+                raise Unmodelled("tab-after-marker")
+            if not content.strip(" \t"):
+                raise Unmodelled("empty-list-item")  # B7: an empty item is outside G
+            self.lists.append(column + spaces + marker.end())
+            self.list_marks.append((column + spaces, self.marker_kind(marker)))
+            prefix = body[:marker.end()]
+            if TASK_BOX.match(content):
+                prefix, content = prefix + content[:4], content[4:]
+            if self.block_start(content, False):
+                raise Unmodelled("block-in-list-item")
+            self.para = ("list", [content.strip()], self.line, prefix)
+            return
+        if self.table is not None:
+            row = table_cells(body)
+            if len(row) > self.table["count"]:
+                raise Unmodelled("table-extra-cells")  # GFM drops the cell, Markdig renders it: a disagreement shrinks G
+            self.table["rows"].append(row)
+            return
+        if "|" in body and number + 1 < len(lines):
+            candidate = lines[number + 1].strip(" \t")
+            if "-" in candidate and TABLE_DELIMITER.match(candidate):
+                if paragraph_open:
+                    raise Unmodelled("table-after-para")
+                if in_list or self.quote:
+                    raise Unmodelled("table-in-container")
+                if "|" not in candidate:
+                    raise Unmodelled("table-setext")  # a pure-dash delimiter is a setext underline in GFM
+                head, delimiter = table_cells(body), table_cells(candidate)
+                if len(head) != len(delimiter):
+                    raise Unmodelled("table-mismatch")
+                self.table = {"count": len(head), "rows": [head], "line": self.line}
+                self.skip_row = True
+                return
+        if not paragraph_open and body.startswith("["):
+            if DEFINITION_START.match(body) or DEFINITION_UNCLOSED.match(body):
+                raise Unmodelled("reference-definition")
+        if paragraph_open:
+            self.guard_table(body)
+            self.para[1].append(body)
+        else:
+            self.para = ("list" if in_list else "top", [body], self.line, "")
+
+    def html_block(self, body, in_list):
+        if body.startswith("<!--"):
+            if in_list:
+                raise Unmodelled("comment-in-list")
+            self.close_blocks()
+            close = body.find("-->", 2)
+            if close >= 0:
+                if body[close + 3:].strip(" \t"):
+                    raise Unmodelled("comment-close-trailing")
+            else:
+                self.comment = self.line
+            return
+        if HTML_TYPE1.match(body):
+            raise Unmodelled("html-block-1")
+        if body.startswith("<?"):
+            raise Unmodelled("html-block-3")
+        if body.startswith("<![CDATA["):
+            raise Unmodelled("html-block-5")
+        if body.startswith("<!"):
+            raise Unmodelled("html-block-4")
+        if DETAILS_LINE.fullmatch(body.strip()):
+            self.close_blocks()
+            self.details = True
+            return
+        name = TAG_NAME.match(body)
+        if name and name[1].lower() in HTML_TYPE6:
+            raise Unmodelled("html-block-6:" + name[1].lower())
+        raise Unmodelled("html-block-7:" + (name[1].lower() if name else "?"))
+
+
+def read_markdown(text):
+    """Read one Markdown file with the closed grammar G into a Reading (see MarkdownReader)."""
+    return MarkdownReader(text).read()
+
+
+@lru_cache(maxsize=128)
+def read_cached(text):
+    """read_markdown for the rules, which read the same page for links, routes and anchors."""
+    return read_markdown(text)
 
 
 def anchor_evidence_for(check, resolved, anchors):
+    """The Reading of a link target, read once per check (None when the file cannot be read: that row is UNKNOWN)."""
     if resolved not in anchors:
         try:
-            anchors[resolved] = anchor_evidence(check.ctx.text(resolved))
+            anchors[resolved] = read_cached(check.ctx.text(resolved))
         except Unavailable as exc:
             check.unknown(str(exc), resolved)
             anchors[resolved] = None
@@ -1055,10 +1525,8 @@ def rendered_layout(ctx):
 
 def check_template_link(check, source, url, note):
     """A link in an overlay template is checked where the template lands (its path below the templates folder) and
-    against the rendered layout, not this checkout's index: a `{{field}}` destination is filled in at render time and
-    is not checked, and a target the overlay would not create still fails. Anchors in templates are not checked."""
-    if "{{" in url:
-        return
+    against the rendered layout, not this checkout's index: a template-placeholder destination is outside the reader's
+    grammar (the reading stops there: an UNKNOWN row), and a target the overlay would not create still fails. Anchors in templates are not checked."""
     try:
         parsed = relative_link(source[len(OVERLAY_TEMPLATES):], url)
     except Unavailable as exc:
@@ -1075,10 +1543,14 @@ def check_template_link(check, source, url, note):
 
 
 def check_links(check, source, body, anchors=None):
-    """Validate every destination the raw text could carry. Emits rows only; it returns no routes, because
-    navigation is proven separately by route_targets."""
+    """Validate exactly the links the closed reader read from the closed blocks of the page, so a FAIL is a link the
+    renderer would draw. An incomplete reading adds one UNKNOWN row naming the stop line and class. It emits rows
+    only; navigation is proven separately by route_targets."""
     if anchors is None:
         anchors = {}
+    reading = read_cached(body)
+    if not reading.complete:
+        check.unknown(stop_text(reading), source)
     reported = set()
 
     def note(reason):
@@ -1087,7 +1559,8 @@ def check_links(check, source, body, anchors=None):
             check.unknown(reason, source)
 
     template = source.startswith(OVERLAY_TEMPLATES)
-    for url in link_destinations(body, note):
+    for link in reading.links:
+        url = link.destination
         if template:
             check_template_link(check, source, url, note)
             continue
@@ -1104,115 +1577,24 @@ def check_links(check, source, body, anchors=None):
             continue
         if anchor and resolved and resolved.lower().endswith(".md"):
             evidence = anchor_evidence_for(check, resolved, anchors)
-            if evidence is not None and anchor not in evidence[0]:
-                if evidence[1]:
-                    check.unknown("relative Markdown anchor cannot be proven (ambiguous or unsupported heading)",
-                                  source, resolved)
-                else:
-                    check.fail("relative Markdown anchor does not exist", source, resolved)
-
-
-# --- positive navigation: a small reader of the leading ordinary blocks -----------------------------------
-
-BACKTICKS = re.compile(r"\x60+")
-PLAIN_TEXT = re.compile(r"(?:[^\[\]\\<>&!]|!(?!\[))+")
-SIMPLE_LINK = re.compile(r"\[([^\[\]\\<>&]*)\]\((<[^<>\\\n]+>|[^\s()<>\[\]\\\"'\x60]+)\)")
-LIST_ROW = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+(?=\S)")
-ATX_ROW = re.compile(r"#{1,6}[ \t]+(?=\S)")
-RULE_ONLY = re.compile(r"[-=*_+~ \t]+")
-
-
-def line_links(line):
-    """Destinations of the visible simple links in one line, or None when the line holds anything unmodelled.
-
-    Complete same-line code spans are skipped (a link inside one does not count); every other bracket, escape,
-    angle bracket, ampersand or image marker is outside the model."""
-    runs = list(BACKTICKS.finditer(line))
-    closing, latest = [None] * len(runs), {}
-    for number in range(len(runs) - 1, -1, -1):
-        length = runs[number].end() - runs[number].start()
-        closing[number] = latest.get(length)
-        latest[length] = number
-    pieces, position, number = [], 0, 0
-    while number < len(runs):
-        if closing[number] is None:
-            return None
-        pieces.append(line[position:runs[number].start()])
-        position = runs[closing[number]].end()
-        number = closing[number] + 1
-    pieces.append(line[position:])
-    links = []
-    for piece in pieces:
-        at = word = 0  # word: where the whitespace-delimited word holding the next link begins
-        while at < len(piece):
-            link = SIMPLE_LINK.match(piece, at)
-            if link:
-                # GFM's extended autolink (www. or a scheme with ://) runs to the next whitespace, so it swallows a
-                # link that follows it in the same word: that line renders one external link and no route.
-                prefix = piece[word:at]
-                if not link[1].strip() or ":" in prefix or "www." in prefix.lower():
-                    return None
-                links.append(link[2][1:-1] if link[2].startswith("<") else link[2])
-                at = word = link.end()
-                continue
-            plain = PLAIN_TEXT.match(piece, at)
-            if plain is None:
-                return None
-            gap = max(plain[0].rfind(char) for char in ASCII_SPACE)
-            if gap >= 0:
-                word = at + gap + 1
-            at = plain.end()
-    return links
-
-
-def route_reading(text):
-    """(destinations, complete): the visible links of the leading run of ordinary blocks, read from byte zero.
-
-    Blocks are plain ATX headings, plain paragraphs and flat list rows. A block is credited only once it is
-    complete; the first unmodelled line (indentation or an indented-code list row, fence, rule, quote, HTML, image,
-    escape, reference, unfinished bracket, a bare carriage return inside a line) ends the reading, the block in
-    progress earns nothing, and complete is False."""
-    credited, block = [], []
-    for raw in text.split("\n"):
-        line = raw.rstrip("\r")
-        if not line.strip():
-            credited += block
-            block = []
-            continue
-        if line[0] in " \t" or "\r" in line or FENCE.match(line) or RULE_ONLY.fullmatch(line):
-            return credited, False
-        heading = ATX_ROW.match(line)
-        row = heading or LIST_ROW.match(line)
-        if row:
-            spacing = row[0][len(row[0].rstrip(" \t")):]
-            if not heading and (len(spacing) > 4 or "\t" in spacing):
-                return credited, False  # five or more spaces after the marker start an indented code block
-            credited += block
-            block = []
-            line = line[row.end():]
-        elif line[0] == "#":
-            return credited, False
-        links = line_links(line)
-        if links is None:
-            return credited, False
-        block += links
-        if heading:
-            credited += block
-            block = []
-    return credited + block, True
-
-
-def route_witnesses(text):
-    """Literal destinations of the visible links in the leading ordinary blocks (see route_reading)."""
-    return route_reading(text)[0]
+            state = evidence.anchor_state(anchor) if evidence is not None else "proven"
+            if state == "absent":
+                check.fail("relative Markdown anchor does not exist", source, resolved)
+            elif state == "dup":
+                check.unknown("relative Markdown anchor cannot be proven: duplicate heading slug", source, resolved)
+            elif state == "unslugged":
+                check.unknown("relative Markdown anchor cannot be proven: a heading on the page has no modelled slug",
+                              source, resolved)
+            elif state == "unknown":
+                check.unknown("relative Markdown anchor cannot be proven: " + stop_text(evidence), source, resolved)
 
 
 def route_targets(check, source, text, anchors):
-    """(routes, complete): tracked files the leading blocks of text really link to, each target resolved and
-    each fragment proven, and whether the reader reached the end of the text."""
+    """(routes, complete): tracked files the plain links of the closed blocks really point at, each target resolved
+    and each fragment proven, and whether the reader reached the end of the text."""
     routes = set()
-    witnesses, complete = route_reading(text)
-    for url in witnesses:
+    reading = read_cached(text)
+    for url in reading.routes():
         try:
             parsed = relative_link(source, url)
             if parsed is None:
@@ -1226,13 +1608,10 @@ def route_targets(check, source, text, anchors):
             continue
         if anchor:
             evidence = anchor_evidence_for(check, resolved, anchors) if resolved.lower().endswith(".md") else None
-            if evidence is None or anchor not in evidence[0]:
+            if evidence is None or evidence.anchor_state(anchor) != "proven":
                 continue
         routes.add(resolved)
-    return routes, complete
-
-
-INCOMPLETE_ROUTES = "link evidence is incomplete: the reader stopped at a construct it does not model"
+    return routes, reading.complete
 
 
 def release_rows(ctx):
@@ -1246,6 +1625,8 @@ def release_rows(ctx):
     ruling = claude_md_exception(ctx)
     if ruling:  # the one named line, in S01 and S02 alike, whether or not the release could be rendered
         rows = rows + [("info", f"{CLAUDE_EXCEPTION} ({ruling})", ("CLAUDE.md",))]
+    for reason in getattr(ctx, "_claude_exception_why", ()):  # a declared exception that was refused: say why (still a DRIFT)
+        rows = rows + [("info", f"named exception refused: {reason}", ("CLAUDE.md",))]
     ctx._release_rows = rows
     return rows
 
@@ -1256,14 +1637,23 @@ CLAUDE_EXCEPTION = "named exception: CLAUDE.md kept by design"
 def claude_md_exception(ctx):
     """The one CLAUDE.md exception (AI3-STANDARD S01): an ops/project.json `render_exceptions` entry that
     repo_render.exception_entries honours (CLAUDE.md, a reason, its `repo` equal to the origin remote, a ruling
-    committed in docs/handoffs/RULES.md whose text names that repo: the same test `lock --write` applies), and
+    committed in the TTN root's docs/handoffs/RULES.md whose text names that repo: the same test `lock --write` applies), and
     CLAUDE.md is tracked. Returns the ruling id, or None. It excuses a DRIFT of CLAUDE.md (repo_render.excused) and
     S02's pointer and digest checks of CLAUDE.md; never a missing file, a STALE row or the lock."""
     if not hasattr(ctx, "_claude_exception"):
-        ruling = None
-        if repo_render is not None and isinstance(ctx.project, dict) and "CLAUDE.md" in ctx.index:
-            entry = repo_render.exception_entries(ctx.project.get("render_exceptions"), ctx.root).get("CLAUDE.md")
-            ruling = entry["ruling"] if entry else None
+        ruling, ctx._claude_exception_why = None, []
+        declared = ctx.project.get("render_exceptions") if isinstance(ctx.project, dict) else None
+        if repo_render is not None and declared and "CLAUDE.md" in ctx.index:
+            try:
+                # the host binding must exist and the TTN root match the independently bound checkout and root commit;
+                # the ruling is read at the commit that proof names, never at a ref by name (as render and lock do)
+                line = ctx.authority_line()
+            except Unavailable as exc:
+                ctx._claude_exception_why.append("TTN root not proven: " + str(exc))
+            else:
+                entry = repo_render.exception_entries(declared, ctx.root, ctx.ttn_root, line,
+                                                      ctx._claude_exception_why).get("CLAUDE.md")
+                ruling = entry["ruling"] if entry else None
         ctx._claude_exception = ruling
     return ctx._claude_exception
 
@@ -1283,9 +1673,13 @@ def _release_rows(ctx):
     if not isinstance(pin, str) or not SHA.fullmatch(pin):
         return [("fail", "release lock has no full source commit", (LOCK,))]
     try:
+        line = ctx.authority_line()  # the renderer reads the registry at the commit this check has proven, never a ref
+    except Unavailable as exc:
+        return [("unknown", "the TTN registry commit could not be proven, so the release is not rendered: " + str(exc), (LOCK,))]
+    try:
         outputs, notes, full, contract_sha, project_id, entries, earlier = repo_render.render_all(
-            ctx.root, pin, contract, ctx.ttn_root, ctx.registry_ref)
-        excepted = repo_render.render_exceptions(ctx.project.get("render_exceptions"), ctx.root)
+            ctx.root, pin, contract, ctx.ttn_root, line)
+        excepted = repo_render.render_exceptions(ctx.project.get("render_exceptions"), ctx.root, ctx.ttn_root, line)
         lock = repo_render.lock_bytes(outputs, full, contract_sha, project_id, ctx.project.get("vendored"),
                                        repo_render.is_tool_source(ctx.root), excepted)
         found = repo_render.drift(ctx.root, entries, outputs, lock, earlier)
@@ -1357,16 +1751,23 @@ def check_release(check):
 RECORDS_WARNING = "records area (history, report-only): "
 
 
-def records_area_list(ctx):
-    """Records areas of this checkout: the generator's fixed roots, handoff and handoffs folders and ops/map.json "records_areas"."""
-    if map_gen is None:
-        return []
-
+def guarded_reader(ctx):
+    """A reader for hand files: the text of an indexed path, or None when it is absent or Unavailable (unmerged entry,
+    symlink, non-regular entry, non-UTF-8). S13 reports an unreadable ops/map.json; report-only readers stay silent."""
     def read(path):
         try:
             return ctx.text(path) if path in ctx.index else None
         except Unavailable:
             return None
+    return read
+
+
+def records_area_list(ctx):
+    """Records areas of this checkout: the generator's fixed roots, handoff and handoffs folders and ops/map.json "records_areas"."""
+    if map_gen is None:
+        return []
+
+    read = guarded_reader(ctx)
     paths = set(ctx.index)
     folders = {"/".join(p.split("/")[:end]) for p in paths for end in range(1, len(p.split("/")))}
     return map_gen.records_areas(paths, folders, map_gen.hand_file(read))
@@ -1477,7 +1878,7 @@ def agents_routes_to_claude(ctx):
     """True when AGENTS.md names CLAUDE.md in its first 15 prose lines, so a reader of AGENTS.md reaches the CLAUDE.md
     kept by design (the route condition of the TTN orchestrator ruling, 2026-12-03, now one S02 check of its own)."""
     try:
-        head = "\n".join(list(prose_lines(ctx.text("AGENTS.md")))[:15])
+        head = "\n".join(read_cached(ctx.text("AGENTS.md")).visible_text[:15])
     except Unavailable:
         return False
     return re.search(r"(?<![\w/.-])CLAUDE\.md\b", head) is not None
@@ -1530,15 +1931,13 @@ def check_root_instructions(check):
                 check.fail("root CODEX.md pointer has extra or different bytes", "CODEX.md")
     body = None if is_vendored(ctx, "AGENTS.md") else check.read("AGENTS.md")
     if body is not None:
-        content = "\n".join(prose_lines(body))
+        content = "\n".join(read_cached(body).visible_text)
         anchors = {}
         check_links(check, "AGENTS.md", body, anchors)
-        routes, complete = route_targets(check, "AGENTS.md", body, anchors)
-        missing = [path for path in AGENT_ROUTES if path not in routes]
-        for path in missing:
-            check.fail("root instructions omit a required route", "AGENTS.md", path)
-        if missing and not complete:
-            check.unknown(INCOMPLETE_ROUTES, "AGENTS.md")
+        routes, _complete = route_targets(check, "AGENTS.md", body, anchors)
+        for path in AGENT_ROUTES:
+            if path not in routes:
+                check.fail("root instructions omit a required route", "AGENTS.md", path)
         for number, pattern in enumerate(FIRST_RULE_LINES, 1):
             if not re.search(pattern, content, re.I):
                 check.fail(f"root instructions omit first-action requirement {number}", "AGENTS.md")
@@ -1682,9 +2081,9 @@ def interpreter_operand(interpreter, options):
         for flag in map(str.lower, operands):
             if flag in {"-file", "-f"}:
                 return next(operands, "")
-            if flag == "-executionpolicy":
+            if flag in {"-executionpolicy", "-version"}:  # both take an operand (ai3/C1a-R15)
                 next(operands, None)
-            elif flag not in {"-nologo", "-noprofile", "-noninteractive", "-sta", "-mta", "-version", "-help"}:
+            elif flag not in {"-nologo", "-noprofile", "-noninteractive", "-sta", "-mta", "-help"}:
                 raise Unavailable("interpreter command entry point is unavailable for offline validation")
     elif interpreter in {"python", "python3", "py", "node", "bash", "sh", "ruby", "cmd"}:
         python = interpreter in {"python", "python3", "py"}
@@ -1854,25 +2253,25 @@ def check_sister_rows(check, rendered):
     table = []
     empty = 0
     stray = 0
-    in_sister = False  # only the table headed "Sister project" holds sister rows; other catalog tables (e.g. agents) do not
-    for line in prose_lines(rendered):
-        if not line.lstrip().startswith("|"):
-            # A sister project written as a bullet outside the table: only "same repo" bullets (in-repo projects) may
-            # sit there, so a bullet naming a project ID that does not say so is an unchecked sister row (review 16, F7).
-            if re.match(r"\s*[-*]\s+.*\([a-z0-9]+(?:-[a-z0-9]+)*\)", line) and "same repo" not in line.lower():
-                stray += 1
-            in_sister = False
+    reading = read_cached(rendered)
+    for line in reading.visible_text:
+        # A sister project written as a bullet outside the table: only "same repo" bullets (in-repo projects) may sit
+        # there, so a bullet naming a project ID that does not say so is an unchecked sister row (review 16, F7).
+        if not line.lstrip().startswith("|") and re.match(r"\s*[-*]\s+.*\([a-z0-9]+(?:-[a-z0-9]+)*\)", line) \
+                and "same repo" not in line.lower():
+            stray += 1
+    for rows in reading.tables:
+        # only the table headed "Sister project" holds sister rows; other catalog tables (e.g. agents) do not
+        if not rows or rows[0][0].strip("\x60").casefold() != "sister project":
             continue
-        cells = [cell.strip().strip("\x60") for cell in line.strip().strip("|").split("|")]
-        if cells and cells[0].casefold() == "sister project":
-            in_sister = True
-            continue
-        if len(cells) < 3 or not in_sister:
-            continue
-        if cells[0] == "No registered sister projects visible to this audience":
-            empty += 1
-        elif ID.fullmatch(cells[1]) and cells[2] and cells[2] != "---":
-            table.append((cells[1], cells[2]))
+        for row in rows[1:]:
+            cells = [cell.strip("\x60") for cell in row]
+            if len(cells) < 3:
+                continue
+            if cells[0] == "No registered sister projects visible to this audience":
+                empty += 1
+            elif ID.fullmatch(cells[1]) and cells[2]:
+                table.append((cells[1], cells[2]))
     if stray or len(table) != len(set(table)) or set(table) != desired or empty != int(not desired):
         check.fail("rendered sister rows differ from the approved visible relationships", "docs/reference/catalog.md", REGISTRY)
 
@@ -1960,18 +2359,17 @@ def check_s03(check):
         agents = check.ctx.text("AGENTS.md")
     except Unavailable:
         agents = ""  # a missing or unreadable file is reported by the rules that need it
-    pending = re.search(r"(?m)^- Board source: pending \(([^)\r\n]+)\)\.", agents)
+    pending = re.search(r"(?m)^- Board source: pending \(([^)\r\n]+)\)\.",
+                        "\n".join(read_cached(agents).visible_text))
     if pending:  # the registry names no board yet: a named UNKNOWN, never a pass and never a failure
         check.unknown("named: board pending (" + pending[1] + ")", "AGENTS.md")
     index = check.read("docs/index.md")
     if index is not None:
         anchors = {}
         check_links(check, "docs/index.md", index, anchors)
-        routes, complete = route_targets(check, "docs/index.md", index, anchors)
+        routes, _complete = route_targets(check, "docs/index.md", index, anchors)
         if not {path for path in routes if path.lower().endswith(".md") and path != "docs/index.md"}:
             check.fail("docs index has no tracked guide routes", "docs/index.md")
-            if not complete:
-                check.unknown(INCOMPLETE_ROUTES, "docs/index.md")
     for guide in ("docs/actions.md", RECORDS_GUIDE, "docs/rules/index.md"):
         body = check.read(guide)
         if body is not None:
@@ -2251,8 +2649,9 @@ CASE_FIELDS = {
 }
 
 
-def case_value(body, label):
-    for line in prose_lines(body):
+def case_value(lines, label):
+    """The value of one case field, read from the visible lines of a closed-block reading."""
+    for line in lines:
         line = line.replace("**", "").replace("__", "").strip()
         named = re.match(r"^(?:[-*]\s+)?(?:" + label + r")\s*:\s*(\S.*)$", line, re.I)
         cell = re.match(r"^\|\s*(?:" + label + r")\s*\|\s*([^|]+)\|", line, re.I)
@@ -2264,11 +2663,11 @@ def case_value(body, label):
 
 def check_s05(check):
     index = check.read(ACCEPTANCE)
-    targets, complete = None, True
+    targets = None
     if index is not None:
         anchors = {}
         check_links(check, ACCEPTANCE, index, anchors)
-        targets, complete = route_targets(check, ACCEPTANCE, index, anchors)
+        targets, _complete = route_targets(check, ACCEPTANCE, index, anchors)
     for path in sorted(check.ctx.index):
         if (not under_prefix(path, CASES) or not path.lower().endswith(".md")
                 or PurePosixPath(path).parent.as_posix().casefold() != CASES.rstrip("/").casefold()
@@ -2278,13 +2677,12 @@ def check_s05(check):
             check.fail("acceptance case path spells the canonical prefix with non-canonical case", path)
         if targets is not None and path not in targets:
             check.fail("acceptance case is not linked by its index", path, ACCEPTANCE)
-            if not complete:
-                check.unknown(INCOMPLETE_ROUTES, path, ACCEPTANCE)
         body = check.read(path)
         if body is None:
             continue
+        visible = read_cached(body).visible_text
         for field, label in CASE_FIELDS.items():
-            value = (case_value(body, label) or "").strip("\x60 ").strip()
+            value = (case_value(visible, label) or "").strip("\x60 ").strip()
             valid = value.casefold() not in {"", "pending", "tbd", "todo", "unknown", "n/a", "none", "..."}
             valid = valid and bool(re.search(r"[A-Za-z0-9]", value)) and not re.search(r"\{\{|^<[^>]+>$|^\[(?:pending|tbd)\]$", value, re.I)
             if field == "input ID":
@@ -2479,11 +2877,16 @@ def checkout_worktrees(check, item, roots):
         check.unknown(str(exc), "workspaces.json")
         return set()
     expected_paths = {path_key(clone), path_key(checkout)}
+    lexical_paths = set(expected_paths)  # approved paths by name only, for a worktree whose directory is missing (ai3/C1a-R14)
     listed = row.get("worktrees")
     if not isinstance(listed, list):
         check.unknown("host binding does not list expected worktrees", "workspaces.json")
     else:
         for raw in listed:
+            try:
+                lexical_paths.add(path_key(local_binding(raw, ctx.ttn_root)))
+            except Unavailable:
+                pass
             try:
                 expected_paths.add(path_key(host_path(raw, ctx.ttn_root)))
             except Unavailable as exc:
@@ -2503,7 +2906,16 @@ def checkout_worktrees(check, item, roots):
         try:
             key = path_key(host_path(raw, ctx.ttn_root))
         except Unavailable as exc:
-            check.unknown(str(exc), "workspaces.json")
+            try:
+                unapproved = path_key(local_binding(raw, ctx.ttn_root)) not in lexical_paths
+            except Unavailable:
+                unapproved = False
+            check.unknown(str(exc), "workspaces.json")  # the directory could not be observed: repo mode stays UNKNOWN
+            if unapproved:  # and a missing directory does not excuse a worktree no binding approves (host report: FAIL)
+                check.subject = set()
+                check.fail("Git lists a worktree outside approved host bindings: " + host_relative(raw, ctx.ttn_root),
+                           "workspaces.json")
+                check.subject = {project_id}
             continue
         if key not in expected_paths:
             check.subject = set()  # host report only (`check --host`): a job or scratch worktree is not this repo's fault
@@ -3009,7 +3421,7 @@ def heading_slugs(path, text):
     slugs, lines, fenced = set(), text.splitlines(), False
     first = next((i for i, x in enumerate(lines) if x.strip()), -1)
     for number, line in enumerate(lines):
-        if FENCE.match(line):
+        if re.match(r" {0,3}(?:\x60{3,}|~{3,})", line):
             fenced = not fenced
             continue
         if fenced or not line.strip():
@@ -3039,7 +3451,16 @@ def check_support_anchor(check, support):
     body = check.read(path)
     if body is None:
         return
-    if anchor not in heading_slugs(path, body):
+    if path.lower().endswith(".md"):  # a positive claim from Markdown comes from the closed reader, never raw lines
+        reading = read_cached(body)
+        state = reading.anchor_state(anchor)
+        if state == "absent":
+            check.fail("shipped file lacks the registered support anchor", path)
+        elif state == "unknown":
+            check.unknown("registered support anchor cannot be proven: " + stop_text(reading), path)
+        elif state in ("dup", "unslugged"):
+            check.unknown("registered support anchor cannot be proven: duplicate or unmodelled heading slug", path)
+    elif anchor not in heading_slugs(path, body):
         check.fail("shipped file lacks the registered support anchor", path)
 
 
@@ -3145,11 +3566,12 @@ def check_export(check):
         check_support_anchor(check, support)
     else:
         readme = check.read(prefix + "README.md")
-        witnesses, complete = route_reading(readme) if readme is not None else ([support], True)
-        if support not in witnesses:
-            check.fail("export omits the registered support route", prefix + "README.md")
-            if not complete:
-                check.unknown(INCOMPLETE_ROUTES, prefix + "README.md")
+        reading = read_cached(readme) if readme is not None else None
+        if reading is not None and support not in reading.routes():
+            if reading.complete:
+                check.fail("export omits the registered support route", prefix + "README.md")
+            else:  # the route may sit after the stop: a negative claim needs the whole file
+                check.unknown(stop_text(reading), prefix + "README.md")
     if ctx.mode != "live":
         check.unknown("independent client release and audience identity evidence unavailable offline", PROJECT)
 
@@ -3218,6 +3640,7 @@ def live_s08_queries(check, probe, ctx, record, remote, visibility, declared, fi
     if release_unknown is not None:
         check.unknown(release_unknown, PROJECT)  # reported, but the audience checks below still run (B6)
     else:
+        tags = None
         if releases:
             found = f"latest release {safe_tag(releases[0].get('tag_name'))} published {safe_day(releases[0].get('published_at'))}"
         else:
@@ -3226,8 +3649,8 @@ def live_s08_queries(check, probe, ctx, record, remote, visibility, declared, fi
         delivered = bool(record.get("delivered"))
         if delivered and not releases:
             check.fail(f"delivered project has no published client release ({found})", PROJECT)
-        else:
-            check.emit("pass", f"client release evidence: {found}", PROJECT)
+        else:  # nothing published and not delivered: nothing was checked, so it is not a pass
+            check.emit("pass" if releases or tags else "info", f"client release evidence: {found}", PROJECT)
     people = probe.gh("api", f"repos/{remote}/collaborators?per_page=100")
     if not isinstance(people, list) or len(people) >= 100:
         raise Unavailable("collaborator list is unreadable or may be truncated at 100")
@@ -3365,10 +3788,20 @@ def new_record_paths(ctx):
     areas = records_area_list(ctx)
     added = set()  # no commit to compare with: nothing can be called new
     for base in (APPROVED_MAIN, "HEAD"):
+        # Only git's own "no such ref" (rev-parse --verify --quiet: exit 1, silent) moves on to the next base. It is
+        # asked without a ^{commit} peel: peeled, a ref naming a missing object (a broken repo) answers exactly like an
+        # absent ref; unpeeled, it passes here and the diff against it fails. Any other failure, of this read or of the
+        # diff against a base that exists, is missing evidence (UNKNOWN), never "nothing was added".
+        known = git(ctx.root, "rev-parse", "--verify", "--quiet", base)
+        if known.returncode == 1 and not known.stdout.strip() and not known.stderr.strip():
+            continue
+        if known.returncode:
+            raise Unavailable("Git could not say whether the comparison commit exists, so new record files are not known")
         result = git(ctx.root, "diff", "--cached", "--name-only", "--diff-filter=A", "-z", base, "--")
-        if result.returncode == 0:
-            added = {p for p in result.stdout.decode("utf-8", "replace").split("\0") if p}
-            break
+        if result.returncode:
+            raise Unavailable("Git could not list the files added since the comparison commit, so new record files are not known")
+        added = {p for p in result.stdout.decode("utf-8", "replace").split("\0") if p}
+        break
     found = []
     for path in sorted(added & set(ctx.index)):
         parts = path.split("/")
@@ -3376,6 +3809,30 @@ def new_record_paths(ctx):
                 or DATED_RECORD.search(parts[-1])):
             found.append(path)
     return found
+
+
+def emit_ledger_top_level(check):
+    """C21 2b (report-only, S15): a tracked ledger/<top> in neither ops/map.json "ledger_lanes" nor "ledger_frozen" is a
+    warning. Top-level entries only (a loose file directly under ledger/ is a stray top-level entry); the inner
+    <date>-<chat>/ shape is not checked. A repo with no tracked ledger/ is silent; one with a ledger but neither key gets
+    one info note and no check (not a failure). An unreadable ops/map.json reads as absent, so it gets that same one
+    info note: never a fail or unknown here, because S13 already reports the unreadable map."""
+    ctx = check.ctx
+    tops = {path.split("/")[1] for path in ctx.index if path.startswith("ledger/")}
+    if not tops or map_gen is None:
+        return
+    hand = map_gen.hand_file(guarded_reader(ctx))
+    lanes, frozen = hand.get("ledger_lanes"), hand.get("ledger_frozen")
+    if not isinstance(lanes, list) and not isinstance(frozen, list):
+        check.emit("info", "ledger top-level check skipped: ops/map.json has neither ledger_lanes nor ledger_frozen", "ledger/")
+        return
+    known = {str(name) for name in (lanes if isinstance(lanes, list) else []) + (frozen if isinstance(frozen, list) else [])}
+    unlisted = sorted(tops - known)
+    for top in unlisted[:S15_LISTED]:
+        check.emit("warn", f"ledger/{top}: ledger top-level entry in neither ledger_lanes nor ledger_frozen of ops/map.json "
+                   "(new records go in a lane; the folder is added to one list or moved)", f"ledger/{top}")
+    if len(unlisted) > S15_LISTED:
+        check.emit("warn", f"{len(unlisted) - S15_LISTED} more ledger top-level entries not listed")
 
 
 def check_s15(check):
@@ -3388,6 +3845,7 @@ def check_s15(check):
         check.emit("warn", f"{path}: looks like scratch, run output or temp; main keeps only durable files", path)
     if len(found) > S15_LISTED:
         check.emit("warn", f"{len(found) - S15_LISTED} more scratch-like tracked paths not listed")
+    emit_ledger_top_level(check)
     if project_role(ctx) != "operations":
         for path in new_record_paths(ctx)[:S15_LISTED]:
             check.emit("warn", f"FAIL-candidate (S15): {path} is a dated, run, ledger, evidence or log file added to a "
@@ -3432,9 +3890,7 @@ def s14_resolve(kind, token, folder):
         return None
     if "/" not in token and "." not in token:
         return None
-    candidates = [token] if kind == "code" else [posixpath.normpath(posixpath.join(folder, token))]
-    path = candidates[0].rstrip("/")
-    path = posixpath.normpath(path)
+    path = posixpath.normpath(token if kind == "code" else posixpath.join(folder, token))
     return None if path.startswith("..") or path == "." else path
 
 
@@ -3447,6 +3903,9 @@ def check_s14(check):
     tops = {p.split("/")[0] for p in tracked if "/" in p}
     exts = {p.rsplit(".", 1)[-1].lower() for p in tracked if "." in p.rsplit("/", 1)[-1]}
     warned = []
+    if tracked.isdisjoint(S14_FILES):
+        check.emit("info", "none of the S14 files is tracked: nothing was checked")
+        check.checked = False
     for name in S14_FILES:
         if name not in tracked:
             continue
@@ -3566,7 +4025,7 @@ def where_record(ctx, args):
         return 0
     if args.record == "board":
         instructions = ctx.text("AGENTS.md")
-        for line in prose_lines(instructions):
+        for line in read_cached(instructions).visible_text:
             source = re.search(r"Board source\s+\x60([^\x60]+)\x60", line, re.I)
             if source and is_relative_path(source[1]) and PurePosixPath(source[1]).name == "board.json":
                 ctx.bytes(source[1])
@@ -3631,7 +4090,7 @@ def collect(context, selected, probe=None):
                 check.unknown(LIVE_UNAVAILABLE)
             else:
                 try:
-                    live.RULES[rule](check, probe or live.Probe())
+                    live.RULES[rule](check, probe or live.Probe(getattr(context, "agents_file", None)))
                 except live.LiveUnavailable as exc:
                     check.unknown(str(exc))
                 except Exception as exc:
@@ -3680,11 +4139,7 @@ def collect(context, selected, probe=None):
             except Exception as exc:
                 check.unknown(str(exc) if type(exc).__name__ == "LiveUnavailable"
                               else f"unexpected {type(exc).__name__} while evaluating live rule", PROJECT)
-            results.extend(check.results)
-        elif context.mode == "live" and rule in RULES and rule not in ("S13", "S14", "S15") and not context.git_error:  # S13, S14 and S15 have no live part
-            check = Check(context, rule)
-            check.unknown("live extension is outside C1a")
-            results.extend(check.results)
+            results.extend(check.results)  # no other offline rule has a live part, so none adds a row here
     for row in results:
         row["project_id"] = context.public_id
     return results
@@ -3747,6 +4202,9 @@ def parser():
                        help="report the whole-host S06 (every project's checkouts and worktrees) once; a --repo check "
                             "reports only that repository's own S06 rows")
     check.add_argument("--selftest", action="store_true")
+    check.add_argument("--agents", type=Path, metavar="FILE",
+                       help="live S11 only: a saved `claude agents --json` snapshot (list of chat rows with name, cwd, state, pid), "
+                            "at most 24 h old by file time; without it S11 stays unknown")
     check.add_argument("--scratch-dir", type=Path,
                        help="make the offline check's scratch folders inside this existing absolute directory (outside the "
                             "audited checkout, or inside its git directory) instead of the OS temp folder")
@@ -3759,15 +4217,18 @@ def parser():
         sub = commands.add_parser(name, help=help_text)
         if repo_render is not None:
             repo_render.add_arguments(sub, rev_required)
+
     return ap
 
 
 def main(argv=None, **bindings):
     try:
         status = _main(argv, **bindings)
-        sys.stdout.flush()
-        sys.stderr.flush()
-        return status
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                stream.flush()
+        # With no standard output stream nothing could be reported: that is missing evidence, never a pass (ai3/C1a-R16).
+        return 2 if sys.stdout is None else status
     except (OSError, ValueError):
         if __name__ == "__main__":
             # Prevent Python from retrying the broken flush at shutdown.
@@ -3780,7 +4241,7 @@ def main(argv=None, **bindings):
 def smoke():
     """A quick in-process smoke check (no Git, no fixtures): `repo.py --selftest`, for CI runners that call every tool."""
     probes = [
-        ("link reader skips code", list(link_destinations("`[a](x.md)` [b](y.md)", lambda _r: None)) == ["y.md"]),
+        ("link reader skips code", [link.destination for link in read_markdown("`[a](x.md)` [b](y.md)\n").links] == ["y.md"]),
         ("origin identity", origin_identity("https://github.com/Org/Repo.git") == ("github.com", "org/repo")),
         ("path safety", is_relative_path("docs/a.md") and not is_relative_path("../a.md")),
         ("client-data scan", client_data_reasons("call (212) 555-0147") == {"phone-nanp"}
@@ -3799,15 +4260,21 @@ def _main(argv, *, cwd=None, ttn_root=None, host_root=None, scanner_path=None):
     first = (sys.argv[1:] if argv is None else list(argv))[:1]
     if first == ["--selftest"]:
         return smoke()
-    if repo_render is None and first in (["render"], ["lock"]):
+    ap = parser()
+    args, extra = ap.parse_known_args(argv)  # without the sibling, render/lock options are unknown to the parser
+    if repo_render is None and args.command in ("render", "lock"):  # the one guard, whatever the argv shape (ai3/C1b-R14)
         print("UNKNOWN: tools/repo_render.py is missing or unusable; render and lock cannot run", file=sys.stderr)
         return 2
-    args = parser().parse_args(argv)
+    if extra:
+        ap.parse_args(argv)  # reports the unrecognized arguments exactly as before
     if args.command == "check" and args.selftest:
         if args.repo or args.rule or args.mode != "offline" or args.json:
             print("--selftest runs its own offline fixtures", file=sys.stderr)
             return 2
         return selftest()
+    if args.command == "check" and args.agents is not None and args.mode != "live":
+        print("--agents binds the live S11 snapshot: use it with check --live", file=sys.stderr)
+        return 2
     authority = {}
     for name, given, env, bound in (("ttn_root", getattr(args, "ttn_root", None), "AI3_TTN_ROOT", ttn_root),
                                     ("host_root", getattr(args, "host_root", None), "AI3_HOST_ROOT", host_root)):
@@ -3817,9 +4284,16 @@ def _main(argv, *, cwd=None, ttn_root=None, host_root=None, scanner_path=None):
     host_root = host_root if host_root is not None else (authority.get("host_root") or {}).get("path")
     if args.command in ("render", "lock"):
         base = Path(cwd) if cwd is not None else Path.cwd()
-        return repo_render.run(args, os.path.abspath(base / (args.repo or ".")), args.command,
-                               Path(ttn_root) if ttn_root is not None else TTN_MAIN,
-                               "HEAD" if "ttn_root" in authority else None)
+        if args.out:  # --out resolves against the same base as --repo (ai3/C1b-R8)
+            args.out = Path(os.path.abspath(base / args.out))
+        root = Path(ttn_root) if ttn_root is not None else TTN_MAIN
+        try:  # the registry is read only at the commit whose root the host binding proves, as `check` reads it
+            line = proven_authority_line(root, host_root, "HEAD" if "ttn_root" in authority else None)
+        except (Unavailable, OSError, RuntimeError, ValueError) as exc:
+            print("UNKNOWN: the registry of the ttn-dev-main checkout (origin/main, or HEAD for --ttn-root) is not read: "
+                  f"its commit is not root-proven by the host binding ({exc})", file=sys.stderr)
+            return 2
+        return repo_render.run(args, os.path.abspath(base / (args.repo or ".")), args.command, root, line)
     try:
         directory = Path(cwd) if cwd is not None else Path.cwd()
         directory = Path(os.path.abspath(directory / (getattr(args, "repo", None) or ".")))
@@ -3831,6 +4305,7 @@ def _main(argv, *, cwd=None, ttn_root=None, host_root=None, scanner_path=None):
                       scratch_dir=getattr(args, "scratch_dir", None))
         if "ttn_root" in authority:
             ctx.registry_ref = "HEAD"
+        ctx.agents_file = Path(os.path.abspath(args.agents)) if getattr(args, "agents", None) is not None else None
     except (OSError, RuntimeError, ValueError, Unavailable):
         if args.command != "check":
             print("UNKNOWN: checkout environment unavailable", file=sys.stderr)

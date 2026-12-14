@@ -932,6 +932,11 @@ def generate(source, out):
     if "project" in prior_meta and isinstance(doc, dict) and isinstance(doc.get("meta"), dict):
         require(doc["meta"].get("project") == prior_meta["project"],
                 f"{out} belongs to a different project")
+    # Row ai3/C21 (S09): the master's directory is built only by `board.py master`. A plain generate from the source-less
+    # authored master would drop it, and a carried-over copy goes stale, so it refuses and leaves the page as it is.
+    source_meta = doc.get("meta") if isinstance(doc, dict) else None  # a missing or non-object meta has no portfolio either
+    require("portfolio" not in prior_meta or (isinstance(source_meta, dict) and "portfolio" in source_meta),
+            f"{out} carries a master directory (meta.portfolio) that a plain generate would drop; rebuild it with `board.py master`")
     validate(doc, previous={r["id"]: r["status"] for r in prior.get("items", [])})
     text = render(doc, receipt(doc, source_hash, prior_meta.get("derived", {})))
     # Reopen the actual stage and the authored input before replacing the last good file.
@@ -940,10 +945,12 @@ def generate(source, out):
 
 def import_board(html, out):
     distinct_output(out, html)
-    require_own_output(out, "json")
+    prior_meta = require_own_output(out, "json").get("meta", {})
     original = Path(html).read_bytes()
     page = Page(original.decode("utf-8-sig"), island_only=True)
     doc = legacy_check(page)
+    if "project" in prior_meta:
+        require(doc["meta"].get("project") == prior_meta["project"], f"{out} belongs to a different project")
     text = serialize(doc)
 
     def verify(stage):
@@ -1360,11 +1367,40 @@ def hosted_observation(project, binding, snapshots, host_root, scratch):
 MASTER_SCOPE = "master row scope"  # contains spaces, so it is never a valid project ID
 
 
-def master(registry, boards, out, master_source=None, pr_snapshot=None, host_root=None):
-    registry, out = Path(registry).resolve(), Path(out).resolve()
-    base = registry.parent
+def registry_base(registry):
+    """The folder the registry's repo-relative refs resolve against (ops/registry/<file> sits two levels below it)."""
+    base = Path(registry).resolve().parent
     if base.name == "registry" and base.parent.name == "ops":
         base = base.parent.parent
+    return base
+
+
+def require_registered_master_directory(html, registry, page):
+    """Row ai3/C21 (S09): the page the registry names as the master must carry its directory (meta.portfolio)."""
+    data = read_source(registry)[0]
+    ref = data.get("master_board_ref") if isinstance(data, dict) else None
+    bound = local_binding(registry_base(registry), ref) if isinstance(ref, str) and ref else None
+    if bound is not None and bound == Path(html).resolve():
+        require("portfolio" in page.doc["meta"],
+                f"{html} is the registered master but has no directory (meta.portfolio); rebuild it with `board.py master`")
+
+
+def page_registry(html):
+    """Review-41 finding 1 (row ai3/C21): the registry `check` uses when no --registry is given: ops/registry/projects.json
+    beside the root of the checkout that holds the page (the nearest folder above it that has one; board-proof.py's default
+    when the page is in the tool's own checkout). None when no folder above the page has one: then nothing names the page
+    the registered master, and the directory guard is skipped. A registry that is there but cannot be read is not skipped:
+    require_registered_master_directory reads it and its error refuses the check."""
+    for folder in Path(html).resolve().parents:
+        candidate = folder / "ops" / "registry" / "projects.json"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def master(registry, boards, out, master_source=None, pr_snapshot=None, host_root=None):
+    registry, out = Path(registry).resolve(), Path(out).resolve()
+    base = registry_base(registry)
     data, registry_hash = read_source(registry)
     projects = data["projects"]
     require(isinstance(projects, dict), "registry projects must be keyed by immutable project ID")
@@ -1513,6 +1549,9 @@ def main(argv=None):
     audit = sub.add_parser("check", help="verify the emitted island, optionally against the exact source bytes")
     audit.add_argument("--html", type=Path, required=True)
     audit.add_argument("--source", type=Path)
+    audit.add_argument("--registry", type=Path, help="project registry: when --html is its registered master board, "
+                       "the page must carry its directory (meta.portfolio); default: ops/registry/projects.json of the "
+                       "checkout that holds the page, skipped only when there is none")
     ingest = sub.add_parser("import", help="import only the legacy JSON island")
     ingest.add_argument("--html", type=Path, required=True)
     ingest.add_argument("--out", type=Path, required=True)
@@ -1535,6 +1574,9 @@ def main(argv=None):
             source = read_source(args.source) if args.source else ()
             page = read_page(args.html)
             verified = check_page(page, *source)
+            registry = args.registry or page_registry(args.html)
+            if registry is not None:
+                require_registered_master_directory(args.html, registry, page)
             stamp = page.doc["meta"]["derived"]
             print(canonical({**verified, **inventory(page.doc), "at": stamp["at"],
                              "source_sha256": stamp["source_sha256"]}))

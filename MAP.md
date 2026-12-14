@@ -21,7 +21,7 @@ Regenerate: `python tools/map-gen.py --repo . --write`. Check: `--check` (exit 0
 - `docs/rules/` -- rule documents for this repo
 - `docs/rules/claude-migration.md` -- Every line of each replaced entry file, old line then new location.
 - `docs/rules/index.md` -- Shared rules for every repo: the pinned [baseline index](../../ops/standard/BASELINE.md).
-- `automation/agents/` -- managed agents and their instructions
+- `automation/agents/` -- managed agents and their instructions; the rule home for models, helpers, subagents and reviews is automation/agents/helpers.md
 
 ### Go here for X
 

@@ -11,12 +11,12 @@
   "source_path": "contract/home-claude-CLAUDE.md",
   "source_sha256": "1dd838c677db0da658f0268571e0416a1398c35070f56bd7f51ef5570a82704c",
   "tools": {
-    "tools/board.py": "d54f986fb052a72c9c20288f926eef987e14d355770e01986dfc1b7e04b2619c",
+    "tools/board.py": "2e3c64bf85fb41059cbbaa3c5ad2bb33e8d1af509fc62d1e19cb1625674cb933",
     "tools/board_schema.json": "517ad3572dc5a428b6ae894c9b5ef6975a5268387c080f64fe2495e1d0cc054a",
-    "tools/map-gen.py": "94744b959c33cb1a1f23ddd9e273d5bfcf42f5d873b8f20cf8a387dccfa8c17c",
-    "tools/repo.py": "b5b57abbcf767c8bc214613643b61b6e8cb81b7e503972b19517aca33f18349b",
-    "tools/repo_render.py": "bbfb2276ec298aa94fcd5ec06feea4d8534159fb9c27ac803308d76315d31b03",
-    "tools/trusted_git.py": "1c6a39a6175de861f2ba077ae7d9cf85122227212918e1f0b0c370a21e7161fa"
+    "tools/map-gen.py": "59c6034b9d96e8020c1c5796b61f69e3fa890dbc15182ca35a71027eb9b205f4",
+    "tools/repo.py": "5dcdf6b88a450858cd3d0ac85989de3a668fa04a60a3e0e05d227db0becffcf0",
+    "tools/repo_render.py": "eb8dc963f9d6d2150d0d0a15bd51e205ebc17c529062d1b33accf5bdc237cfd4",
+    "tools/trusted_git.py": "403c565a0e642f9129d8420033c49aa7aef8db9b48ad22c2a08c952ed5741be7"
   },
   "vendored": {
     "paths": [
