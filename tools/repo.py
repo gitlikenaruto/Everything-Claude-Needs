@@ -3300,7 +3300,7 @@ def scan_record(raw, allow=None):
     return client_data_reasons(text, allow)
 
 
-SCANNER_DIGEST = "82e054bc25eca607ac73377120c5cc2c43839cc8f68cf5afc68ac49f4b2d01f6"
+SCANNER_DIGEST = "a071d26e62f6bc9737f6a449fcfdcb1a9a13ac8367e4267275b33150b9cbb2f5"
 SCANNER_TIMEOUT_SECONDS = 60
 SCANNER_CATEGORIES = frozenset("""
 slack-bot slack-user slack-app jwt supabase-secret supabase-pub anthropic openai github-pat google-api aws-akid

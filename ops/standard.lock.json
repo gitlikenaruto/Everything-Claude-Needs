@@ -14,10 +14,10 @@
     "tools/board.py": "sha256:a8534cfe3f7ae81c30f29b86c9912bf8fd5c4dc73739a781efa8a385a5696c27",
     "tools/board_schema.json": "sha256:517ad3572dc5a428b6ae894c9b5ef6975a5268387c080f64fe2495e1d0cc054a",
     "tools/map-gen.py": "sha256:59c6034b9d96e8020c1c5796b61f69e3fa890dbc15182ca35a71027eb9b205f4",
-    "tools/repo.py": "sha256:3b07eec450bafd59ca377ba85e1c31cec01a012ab54e29c853d44dab06f76444",
+    "tools/repo.py": "sha256:c69b5794ceaa43a6f2943b9eb1047984f16b112ede8b83ec734dbc96d6bd267c",
     "tools/repo_live.py": "sha256:dc4758bc4b2bf5807141f624fce1f6c39a8a91d378a839934342af78578cca23",
     "tools/repo_render.py": "sha256:6b4987f05d46165adc9d425858f986e0c41a823cb1d7850fcb62b0b1c646f6e0",
-    "tools/secret-scan.py": "sha256:82e054bc25eca607ac73377120c5cc2c43839cc8f68cf5afc68ac49f4b2d01f6",
+    "tools/secret-scan.py": "sha256:a071d26e62f6bc9737f6a449fcfdcb1a9a13ac8367e4267275b33150b9cbb2f5",
     "tools/trusted_git.py": "sha256:403c565a0e642f9129d8420033c49aa7aef8db9b48ad22c2a08c952ed5741be7"
   },
   "vendored": {

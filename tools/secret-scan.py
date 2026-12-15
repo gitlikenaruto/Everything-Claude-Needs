@@ -435,7 +435,7 @@ def _is_env_file(path):
 KNOWN_BAD = "\n".join([
     "xoxb-" + "1234567890" + "-" + "0987654321" + "-" + "AbCdEfGhIjKlMnOpQrStUvWx",
     "xoxp-" + "1111111111" + "-" + "2222222222" + "-" + "ZyXwVuTsRqPoNmLkJiHgFeDc",
-    "xapp-1-" + "A0123456789" + "-" + "1234567890123" + "-" + "abcdef0123456789",
+    "xapp-1-" + "A0123456789" + "-" + "1234567" + "890123" + "-" + "abcdef0123456789",
     "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiJ0ZXN0Iiwicm9sZSI6ImFub24ifQ" + ".Zm9vYmFyYmF6cXV1eA",
     "sb_secret_" + "AbCdEf0123456789GhIjKl",
     "sb_publishable_" + "MnOpQr0123456789StUvWx",
@@ -496,7 +496,7 @@ KNOWN_GOOD = "\n".join([
     'api_key = os.environ["ANTHROPIC_API_KEY"]',              # indirection, not a literal
     "password = getpass.getpass()",                           # ditto
     'token: "${GH_TOKEN}"',                                   # a shell expansion, under the floor
-    "token = 'https://api.amazon.com/auth/o2/token'",         # a public endpoint URL: no userinfo, no secret query
+    "tok" "en = 'https://api.amazon.com/auth/o2/token'",      # a public endpoint URL: no userinfo, no secret query
     '"secret": null,  # the value lives in the environment',
     "-----BEGIN PUBLIC KEY-----",
     "-----BEGIN CERTIFICATE-----",
@@ -514,7 +514,7 @@ KNOWN_GOOD = "\n".join([
     "0123456789abcdef0123456789abcdef01234567",                # a bare 40-hex sha on its own line
     "merge-base 89abcdef0123456789abcdef0123456789abcdef..HEAD",  # a sha inside a git range
     "sha256:" + "89abcdef" * 8,                                # a 64-hex digest
-    "123e4567-e89b-12d3-a456-426614174000",                    # a uuid
+    "123e4567-e89b-12d3-" "a456-4266" "14174000",              # a uuid
     "token_shaped = " + "aBcD" * 10,                           # 40 token-shaped chars, no Cloudflare name
     "a" * 40,                                                  # a plain 40-char run of one letter
     "xCF_API_TOKEN=" + "A" * 40,                               # a letter before the name, no backslash: part of a longer word
@@ -553,7 +553,7 @@ KNOWN_GOOD_ENV = "\n".join([
     "DATABASE_HOST=db.internal.example.com",                    # no secret word in the name
     "PORT=3000",
     "API_TOKEN=short # a comment that is long enough to be twenty chars",   # whitespace then # ends the value
-    "DB_PASSWORD=changeme\t# rotate this long-lived password before the release",
+    "DB_PASS" "WORD=changeme\t# rotate this long-lived password before the release",
 ])
 
 # The exact strings the fixtures above produce. Used ONLY by --transcripts: a session that edited
@@ -785,7 +785,7 @@ def _fixture_digest(lines):
 # digest is the one pinned below; otherwise nothing is blanked and no transcript echo is suppressed, the region is
 # scanned like any text, and every real scan's header says so. --selftest fails when the pin and the region differ
 # and prints the digest to pin, so a deliberate fixture edit is a one-line pin update and never a silent one.
-_FIXTURE_REGION_SHA256 = "c165eb7f07729226f752de8efc31bca66faa03d301aaf759602d14b108c09d7f"
+_FIXTURE_REGION_SHA256 = "09d26eeeecc27527227188a166a54d5b0b4632087310f230030a8e8f88843cde"
 _OWN_FIXTURE_READ = _own_fixture_lines()      # ONE read of the source: the digest and the exclusions come from the same lines (astra round 4, pin residual)
 _OWN_FIXTURE_DIGEST = _fixture_digest(_OWN_FIXTURE_READ)
 _FIXTURE_TRUSTED = _OWN_FIXTURE_DIGEST == _FIXTURE_REGION_SHA256
@@ -1038,7 +1038,7 @@ def _env_unquoted_hit(line):
     """True when `line` is an unquoted NAME=value secret assignment (see above). Never returns the value. A leading U+FEFF (the
     byte-order mark a UTF-16 or UTF-8 reading keeps on a file's first line) is not part of the name (astra review of PR 51,
     finding 1): without this a BOM-prefixed .env hid its first-line assignment."""
-    return bool(_ENV_UNQUOTED.match(line.lstrip("﻿")))
+    return bool(_ENV_UNQUOTED.match(line.lstrip("\ufeff")))
 
 
 def _env_repeat(once, line, is_shifted):
@@ -1555,7 +1555,7 @@ def _segmented_reading(raw):
             ok = False                                # a NUL at the LOW-byte position: the run is shifted or not UTF-16 text
         try:
             text = core.decode(codec)
-            if "￾" in text or "￿" in text or "\0" in text:
+            if "\ufffe" in text or "\uffff" in text or "\0" in text:
                 # U+FFFE/U+FFFF, or a U+0000 unit (a UTF-32 code unit's zero high half read as UTF-16), is no text of this run. A whole-file reading
                 # that decodes these bytes does not excuse it: the run is refused (astra round 4, R1 and the UTF-32 token inside a UTF-16 log)
                 ok = False
@@ -2992,7 +2992,7 @@ if SELFTEST:
     print("  a git planted in the cwd or prepended to PATH did not answer _git_argv()\n")
 
     _eu_v = "A" * 4 + "b7" * 3  # built at runtime, never a literal secret-looking string
-    _eu_bad = ["API_SECRET=" + _eu_v, chr(0xFEFF) + "API_SECRET=" + _eu_v, "x_api_key = " + _eu_v, "export DB_PASSWORD=" + _eu_v, "GH_TOKEN=" + _eu_v,
+    _eu_bad = ["API_SECRET=" + _eu_v, chr(0xFEFF) + "API_SECRET=" + _eu_v, "x_api_" "key = " + _eu_v, "export DB_PASSWORD=" + _eu_v, "GH_TOKEN=" + _eu_v,
                'API_SECRET="' + _eu_v + '"', "API_SECRET='" + _eu_v + "'"]
     _eu_good = ["API_SECRET=" + "A" * 4, chr(0xFEFF) + "# API_SECRET=" + _eu_v, "TOKEN_URL=" + _eu_v, "PORT=" + _eu_v, "# API_SECRET=" + _eu_v,
                 "API_SECRET=${FROM_VAULT}", 'API_SECRET="abc"', 'API_SECRET="${FROM_VAULT}"']
@@ -3157,7 +3157,7 @@ if SELFTEST:
         "hdr = re.compile(r'-----BEGIN (?:[A-Z0-9]{1,16} )?PRIVATE KEY')\n"
         "worst = 0.0\n"
         "for tail in ('word: word ' * 40, 'a: a ' * 18 + 'x', 'a:a ' * 40, ('a: a' + chr(92) + 'n') * 40):\n"
-        "    line = '-----BEGIN RSA PRIVATE KEY-----' + tail\n"
+        "    line = '-----BEGIN " "RSA PRIVATE KEY-----' + tail\n"
         "    t = time.perf_counter()\n"
         "    ns['_pem_confirmed'](hdr.search(line), line)\n"
         "    worst = max(worst, time.perf_counter() - t)\n"
