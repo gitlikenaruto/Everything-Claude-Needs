@@ -686,7 +686,8 @@ def vendored_block(value):
 
 EXCEPTABLE = "CLAUDE.md"  # the one file a repo may keep by design: the owner's permanent rules
 RULING_ID = re.compile(r"R-\d{8}-[A-Za-z0-9][A-Za-z0-9-]*\Z")
-RULES_FILE = "docs/handoffs/RULES.md"
+RULES_FILE = "docs/handoffs/RULES.md"  # the frozen archive after the registry cut
+CORE_FILE = "docs/handoffs/RULES-CORE.md"  # the active registry: a ruling admitted after the cut lives only here
 
 
 GITHUB_REMOTE = re.compile(r"(?i)(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
@@ -707,7 +708,8 @@ ttn_proof = None  # set by repo.py: (root) -> None when root proves it is TTN's 
 
 
 def committed_ruling(ttn_root, ruling, ref, why=None):
-    """The text of the `## <id>` section of the TTN authority's COMMITTED docs/handoffs/RULES.md, up to the next `## `
+    """The text of the `## <id>` section of the TTN authority's COMMITTED docs/handoffs/RULES.md (the frozen archive; after the registry
+    cut, when the archive lacks the id, docs/handoffs/RULES-CORE.md at the same commit), up to the next `## `
     heading, read at the commit `ref`: the full commit id the host binding proved (repo.py authority_line, which is the
     checkout's HEAD commit when --ttn-root / AI3_TTN_ROOT binds the check to it, else the commit refs/remotes/origin/main
     named when its root was proven; proven_authority_line returns the same for render and lock), so the root-commit pin
@@ -741,9 +743,19 @@ def committed_ruling(ttn_root, ruling, ref, why=None):
         text = decode(git(root, "show", f"{anchor}:{RULES_FILE}"))
     except (Unknown, OSError) as exc:
         return refuse(f"{RULES_FILE} not readable at {anchor} ({exc})")
-    heading = re.search(r"(?m)^## " + re.escape(ruling) + r"[ \t]*$", text)
+    pattern = r"(?m)^## " + re.escape(ruling) + r"[ \t]*$"
+    heading = re.search(pattern, text)
+    if heading is None:  # not in the archive: the core at the same commit (a core that cannot be read is no ruling, fail closed)
+        try:
+            core = git_run(root, "show", f"{anchor}:{CORE_FILE}")
+            core_text = decode(core.stdout) if core.returncode == 0 else ""
+        except (Unknown, OSError):
+            core_text = ""
+        heading = re.search(pattern, core_text)
+        if heading is not None:
+            text = core_text
     if heading is None:
-        return refuse(f"no `## {ruling}` heading in {RULES_FILE} at {anchor}")
+        return refuse(f"no `## {ruling}` heading in {RULES_FILE} or {CORE_FILE} at {anchor}")
     following = re.search(r"(?m)^## ", text[heading.end():])
     return text[heading.end():heading.end() + following.start()] if following else text[heading.end():]
 

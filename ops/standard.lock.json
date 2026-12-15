@@ -16,7 +16,7 @@
     "tools/map-gen.py": "sha256:59c6034b9d96e8020c1c5796b61f69e3fa890dbc15182ca35a71027eb9b205f4",
     "tools/repo.py": "sha256:3b07eec450bafd59ca377ba85e1c31cec01a012ab54e29c853d44dab06f76444",
     "tools/repo_live.py": "sha256:dc4758bc4b2bf5807141f624fce1f6c39a8a91d378a839934342af78578cca23",
-    "tools/repo_render.py": "sha256:fdae6df4b0a92a5e3af50fdaaefd7a7222181c9668af90eec7f19b1d080b27ba",
+    "tools/repo_render.py": "sha256:6b4987f05d46165adc9d425858f986e0c41a823cb1d7850fcb62b0b1c646f6e0",
     "tools/secret-scan.py": "sha256:82e054bc25eca607ac73377120c5cc2c43839cc8f68cf5afc68ac49f4b2d01f6",
     "tools/trusted_git.py": "sha256:403c565a0e642f9129d8420033c49aa7aef8db9b48ad22c2a08c952ed5741be7"
   },
