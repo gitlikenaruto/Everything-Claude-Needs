@@ -11,8 +11,8 @@
   "source_path": "contract/home-claude-CLAUDE.md",
   "source_sha256": "1dd838c677db0da658f0268571e0416a1398c35070f56bd7f51ef5570a82704c",
   "tools": {
-    "tools/board.py": "sha256:a8534cfe3f7ae81c30f29b86c9912bf8fd5c4dc73739a781efa8a385a5696c27",
-    "tools/board_schema.json": "sha256:517ad3572dc5a428b6ae894c9b5ef6975a5268387c080f64fe2495e1d0cc054a",
+    "tools/board.py": "sha256:557fc4375b4c8324cba9a54f7aa5752628f79c88e82993255e75e0e8bbdcbdd9",
+    "tools/board_schema.json": "sha256:9b9e5c7c9fe0278eb626fb973627aac3f4c1821a535a8ade1d33700509e3bb3d",
     "tools/map-gen.py": "sha256:59c6034b9d96e8020c1c5796b61f69e3fa890dbc15182ca35a71027eb9b205f4",
     "tools/repo.py": "sha256:c69b5794ceaa43a6f2943b9eb1047984f16b112ede8b83ec734dbc96d6bd267c",
     "tools/repo_live.py": "sha256:dc4758bc4b2bf5807141f624fce1f6c39a8a91d378a839934342af78578cca23",

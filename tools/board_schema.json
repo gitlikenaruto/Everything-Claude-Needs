@@ -34,7 +34,8 @@
         "blocked_by_ext": {},
         "park_reason": {},
         "same_as": {"type": "array", "maxItems": 1, "items": {"type": "string", "minLength": 1}},
-        "owner_actions": {}
+        "owner_actions": {},
+        "waits_on": {"type": "string", "pattern": "nothing|(owner|dev|row|phase|dependency):\\s*\\S.*|guard\\b.*"}
       },
       "$comment": "Legacy owner_words and other imported values remain at their original paths. New rows use owner_input_ids. Phase membership, identity and closure proof also need board-level checks.",
       "additionalProperties": true

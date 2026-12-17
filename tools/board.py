@@ -8,6 +8,7 @@ items. A historical summary refers to its authored row by the existing ID.
 """
 
 import argparse
+import ctypes
 from collections import Counter
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
@@ -22,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import quote, unquote, urlsplit
 
 
@@ -30,6 +32,42 @@ TERMINAL = {"done", "parked", "dropped"}
 LEGACY_COUNTS = ("item_count", "open_count", "alias_count", "island_fnv1a")
 NEW_ROW = json.loads(Path(__file__).with_name("board_schema.json").read_text(
     encoding="utf-8"))["$defs"]["newRow"]
+
+
+MIN_FREE_GB = 3.0       # the owner's free-memory floor for a heavy run (R-66)
+TEST_FREE_GB = 3.5      # while a selftest or test suite runs
+LOW_MEMORY = 3          # exit code: refused before any render, and the selftest's "waiting, not failing" code
+
+
+class LowMemory(Exception):
+    """Free memory is under the floor (R66); a wait, never a defect. Python's own MemoryError is not this."""
+
+
+def free_gb():
+    """Free physical memory in GB (Windows GlobalMemoryStatusEx, as tools/codex-task.py reads it); None when unreadable."""
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                    ("avail", ctypes.c_ulonglong), ("tpage", ctypes.c_ulonglong), ("apage", ctypes.c_ulonglong),
+                    ("tvirt", ctypes.c_ulonglong), ("avirt", ctypes.c_ulonglong), ("ext", ctypes.c_ulonglong)]
+    try:
+        status = Status(ctypes.sizeof(Status))
+        if not ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        return status.avail / 1024**3
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def memory_floor(testing=None):
+    testing = ("unittest" in sys.modules or "--selftest" in sys.argv) if testing is None else testing
+    return TEST_FREE_GB if testing else MIN_FREE_GB
+
+
+def require_memory():
+    """Refuse a render when free memory is under the floor. An unreadable reading does not block (fail open on the probe only)."""
+    free, floor = free_gb(), memory_floor()
+    if free is not None and free < floor:
+        raise LowMemory(f"free memory {free:.1f} GB is under the {floor:g} GB floor; nothing was written")
 
 
 def require(condition, message):
@@ -287,6 +325,20 @@ def calendar_date(value):
         return False
 
 
+WAITS_ON = re.compile(r"nothing|(?:owner|dev|row|phase|dependency):\s*\S.*|guard\b.*", re.DOTALL)
+
+
+def waits_on_issue(row, board):
+    """OI-20261216-dec41-04: a live row on a board that requires it names what it waits on."""
+    if row["status"] in TERMINAL:
+        return None
+    value = row.get("waits_on")
+    if isinstance(value, str) and WAITS_ON.fullmatch(value):
+        return None
+    return (f"{board}: {row['id']} ({row['status']}) needs waits_on: nothing, or owner: / dev: / row: / dependency: / guard / phase: "
+            f"(found {value!r})")
+
+
 def field_issues(row, phases):
     issues = set(NEW_ROW["required"]).difference(row)
     for field, rule in NEW_ROW["properties"].items():
@@ -348,6 +400,9 @@ def validate(doc, *, importing=False, previous=None):
         require("owner_input_ids" not in row or string_list(row["owner_input_ids"]),
                 f"{key}: invalid owner_input_ids")
         issues = field_issues(row, phases)
+        if meta.get("waits_on_required") is True and not importing:
+            problem = waits_on_issue(row, str(meta.get("title") or meta.get("project") or "board"))
+            require(problem is None, problem)
         permitted = legacy.get(key, {})
         require(isinstance(permitted, dict), f"{key}: invalid legacy field receipt")
         missing_proof = (row["status"] == "done" and not row.get("same_as") and
@@ -562,12 +617,14 @@ def render_row(row, redirects, ready):
         worker = "unassigned"
     summary = [escape(key), escape(display(row.get("title") or key)), escape(row["status"]),
                "Worker " + escape(worker)]
+    if isinstance(row.get("waits_on"), str) and row["waits_on"]:
+        summary.insert(3, "Waits on " + escape(row["waits_on"]))
     if "pri" in row:
         summary.append("Priority " + escape(display(row["pri"])))
     if key in ready:
         summary.append("Ready")
     fields = [f"<dt>{escape(name)}</dt><dd>{escape(display(value))}</dd>"
-              for name, value in row.items() if name not in ("id", "title", "status", "who", "pri")]
+              for name, value in row.items() if name not in ("id", "title", "status", "who", "pri", "waits_on")]
     target = link("task:" + key, fragment(dest), "Alias of " + dest if dest != key else key)
     return (f'<details id="{escape(key)}" data-status="{escape(row["status"])}" '
             f'data-ready="{str(key in ready).lower()}" data-target="{escape(dest)}">'
@@ -891,21 +948,41 @@ def read_source(path):
     return parse_json(data.decode("utf-8-sig")), digest(data)
 
 
+REPLACE_TRIES = 12      # Windows refuses os.replace for a moment while another render replaces the same page
+REPLACE_WAIT = 0.05
+
+
+def replace_with_retry(src, dst):
+    """os.replace, retried briefly on PermissionError: two renders of one page race on Windows (WinError 5 for the one that
+    loses), and a real lock still raises after the last try, so the old page stays and the caller reports it."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            if attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(REPLACE_WAIT)
+
+
 def atomic_write(out, text, verify):
+    # A unique temp per render (mkstemp creates it exclusively, never following a link at a fixed name): two renders of one
+    # output never share a file, so neither publishes the other's partial page unverified and neither os.replace loses its
+    # source. A run removes only the temp it created itself; a render killed before the replace leaves its own temp, which
+    # nothing here reuses, follows or deletes. A failure to create the temp leaves every other file alone.
     out = Path(out)
-    temp = None
+    fd, name = tempfile.mkstemp(dir=out.parent, prefix="." + out.name + ".", suffix=".tmp")
+    temp = Path(name)
+    made = True
     try:
-        with tempfile.NamedTemporaryFile(dir=out.parent, prefix="." + out.name + ".",
-                                         suffix=".tmp", delete=False) as stream:
-            temp = Path(stream.name)
+        with os.fdopen(fd, "wb") as stream:
             stream.write(text.encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
         verify(temp)
-        os.replace(temp, out)
-        temp = None
+        replace_with_retry(temp, out)
+        made = False
     finally:
-        if temp is not None:
+        if made:
             temp.unlink(missing_ok=True)
 
 
@@ -1212,6 +1289,8 @@ def require_own_output(out, kind):
             out.lstat()
         except FileNotFoundError:
             return {}
+    except PermissionError:
+        raise  # a locked or unreadable destination is an OS refusal, reported as such (exit 2), not a foreign file
     except (OSError, ValueError, TypeError, LookupError, AttributeError, AssertionError, RecursionError):
         pass
     require(False, f"{out} is not a file this tool generated")
@@ -1568,6 +1647,10 @@ def check_master_source(doc):
 
 def smoke():
     """A quick in-process smoke check: `board.py --selftest`, for CI runners that call every tool."""
+    free = free_gb()
+    gate = free is None or free >= memory_floor()
+    print(("ok   " if gate else "SKIP ") + f"free memory at least {memory_floor():g} GB"
+          + ("" if gate else f" (found {free:.1f} GB: waiting under the floor, not a failure)"))
     ok = canonical({"b": 1, "a": [1]}) == canonical({"a": [1], "b": 1}) and callable(generate) and callable(main)
     print(("ok   " if ok else "FAIL ") + "canonical form and entry points")
     try:  # a must-fail case: a duplicate JSON member is refused, never silently merged
@@ -1576,7 +1659,9 @@ def smoke():
     except ValueError:
         refused = True
     print(("ok   " if refused else "FAIL ") + "duplicate JSON member refused")
-    return 0 if ok and refused else 1
+    if not (ok and refused):
+        return 1
+    return 0 if gate else LOW_MEMORY
 
 
 def main(argv=None):
@@ -1609,6 +1694,8 @@ def main(argv=None):
     index.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
+        if args.command != "check":
+            require_memory()
         if args.command == "generate":
             generate(args.source, args.out)
         elif args.command == "check":
@@ -1626,8 +1713,12 @@ def main(argv=None):
         else:
             host = args.host_root or Path(os.environ.get("AI3_HOST_ROOT") or Path.home() / "TTN-host")
             master(args.registry, args.boards, args.out, args.master_source, args.pr_snapshot, host)
+    except LowMemory as exc:
+        print(f"board: {exc}", file=sys.stderr)
+        return LOW_MEMORY
     except OSError as exc:
-        print(f"board: {exc.strerror or type(exc).__name__}", file=sys.stderr)
+        where = f" ({exc.filename})" if getattr(exc, "filename", None) else ""
+        print(f"board: {exc.strerror or type(exc).__name__}{where}", file=sys.stderr)
         return 2
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
         print(f"board: {exc}", file=sys.stderr)
