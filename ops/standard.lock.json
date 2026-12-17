@@ -1,0 +1,48 @@
+{
+  "digests": {
+    "CODEX.md": "746d0fc9ecde11d3f4a34f504e713080e2638dc94c96a3c52e1a62b081da9a0a",
+    "GEMINI.md": "42fbbc9d55ee0d149c90e4bf93abe8b7278a5482b232be6f5bfc59cc0465e694",
+    "ops/standard/BASELINE.md": "7dfb27398764c4fbb45ba392dd498cfe5d3e37e13600dcb30b37f1ae303e6319"
+  },
+  "project_id": "everything-claude-needs",
+  "renderer_revision": "ai3-render-1",
+  "schema_version": "ai3-lock-1",
+  "source_commit": "9bfe94cf362536cae05f739e43fa900d72ab0d6f",
+  "source_path": "contract/home-claude-CLAUDE.md",
+  "source_sha256": "1dd838c677db0da658f0268571e0416a1398c35070f56bd7f51ef5570a82704c",
+  "tools": {
+    "tools/board.py": "sha256:557fc4375b4c8324cba9a54f7aa5752628f79c88e82993255e75e0e8bbdcbdd9",
+    "tools/board_schema.json": "sha256:9b9e5c7c9fe0278eb626fb973627aac3f4c1821a535a8ade1d33700509e3bb3d",
+    "tools/map-gen.py": "sha256:59c6034b9d96e8020c1c5796b61f69e3fa890dbc15182ca35a71027eb9b205f4",
+    "tools/repo.py": "sha256:c69b5794ceaa43a6f2943b9eb1047984f16b112ede8b83ec734dbc96d6bd267c",
+    "tools/repo_live.py": "sha256:dc4758bc4b2bf5807141f624fce1f6c39a8a91d378a839934342af78578cca23",
+    "tools/repo_render.py": "sha256:6b4987f05d46165adc9d425858f986e0c41a823cb1d7850fcb62b0b1c646f6e0",
+    "tools/secret-scan.py": "sha256:a071d26e62f6bc9737f6a449fcfdcb1a9a13ac8367e4267275b33150b9cbb2f5",
+    "tools/trusted_git.py": "sha256:403c565a0e642f9129d8420033c49aa7aef8db9b48ad22c2a08c952ed5741be7"
+  },
+  "vendored": {
+    "paths": [
+      "AGENTS.md",
+      "CLAUDE.md",
+      "docs/de-DE/**",
+      "docs/es/**",
+      "docs/ja-JP/**",
+      "docs/ko-KR/**",
+      "docs/pt-BR/**",
+      "docs/ru/**",
+      "docs/th/**",
+      "docs/tr/**",
+      "docs/ur/**",
+      "docs/vi-VN/**",
+      "docs/zh-CN/**",
+      "docs/zh-TW/**",
+      "docs/architecture/**",
+      "docs/business/**",
+      "docs/design/**",
+      "docs/releases/**",
+      "rules/**"
+    ],
+    "reason": "upstream plugin payload",
+    "upstream": "https://github.com/affaan-m/ECC"
+  }
+}

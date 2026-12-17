@@ -1,0 +1,53 @@
+{
+  "project_id": "everything-claude-needs",
+  "display_name": "Everything Claude Needs",
+  "purpose": "Everything Claude Needs is gitlikenaruto's audited fork of affaan-m/ECC (Everything Claude Code, a Claude Code plugin), not adopted wholesale: only its React rule pack was taken.",
+  "product_class": "internal-tool",
+  "delivery_profile": "internal",
+  "vendored": {
+    "upstream": "https://github.com/affaan-m/ECC",
+    "paths": [
+      "AGENTS.md",
+      "CLAUDE.md",
+      "docs/de-DE/**",
+      "docs/es/**",
+      "docs/ja-JP/**",
+      "docs/ko-KR/**",
+      "docs/pt-BR/**",
+      "docs/ru/**",
+      "docs/th/**",
+      "docs/tr/**",
+      "docs/ur/**",
+      "docs/vi-VN/**",
+      "docs/zh-CN/**",
+      "docs/zh-TW/**",
+      "docs/architecture/**",
+      "docs/business/**",
+      "docs/design/**",
+      "docs/releases/**",
+      "rules/**"
+    ],
+    "reason": "upstream plugin payload"
+  },
+  "component_scopes": [
+    ".codex",
+    ".gemini",
+    "docs/es",
+    "docs/es/examples",
+    "docs/ja-JP",
+    "docs/ja-JP/examples",
+    "docs/ko-KR/examples",
+    "docs/pt-BR/examples",
+    "docs/tr",
+    "docs/tr/examples",
+    "docs/zh-CN",
+    "docs/zh-CN/examples",
+    "examples"
+  ],
+  "sister_projects": [],
+  "essentials": "This is a vendored fork of affaan-m/ECC, so upstream plugin content is otherwise unchanged; read ops/local-instructions.md first, which keeps upstream's former AGENTS.md and CLAUDE.md verbatim (prompt defense baseline, test commands, architecture, contributing and skills table), and run the registered verify action (`py -3 tools/repo.py run verify`) before and after a change.",
+  "resolver_keys": {
+    "board": "board/board.json",
+    "board_html": "board/board.html"
+  }
+}

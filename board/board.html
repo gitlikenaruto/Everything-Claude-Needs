@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Everything Claude Needs board</title><style>
+:root {color-scheme:light dark;font:100%/1.5 system-ui,sans-serif}
+body {max-width:74rem;margin:auto;padding:1.25rem} nav,summary {padding:.5rem 0}
+details {border-top:1px solid GrayText;padding:.25rem 0} summary {cursor:pointer}
+dl {display:grid;grid-template-columns:minmax(5rem,9rem) 1fr;gap:.35rem 1rem}
+dd {margin:0;white-space:pre-wrap;overflow-wrap:anywhere} dt,th {font-weight:600}
+table {width:100%;border-collapse:collapse} th,td {text-align:left;vertical-align:top;padding:.4rem}
+code {overflow-wrap:anywhere} :target {outline:2px solid Highlight}
+</style></head><body>
+<nav><a data-link="master" href="master.html">Master board</a> · <a data-link="operator" href="../owner/operator-todo.html">Operator page</a></nav>
+<header data-as-of="2026-12-03T10:01:36+00:00" data-source="c477c28897da25494b6acb8235d9294cc8002652ec7d6235170ce0a2fe8c64eb"><h1>Everything Claude Needs board</h1><p>everything-claude-needs · Audited fork of affaan-m/ECC: only the React rule pack was taken. Rows here track the AI 3.0 overlay and the fork&#x27;s own upkeep.</p>
+<p>As of 2026-12-03T10:01:36+00:00 · Source SHA-256 <code>c477c28897da25494b6acb8235d9294cc8002652ec7d6235170ce0a2fe8c64eb</code></p></header>
+<div id="parse-guard" role="status">UNVERIFIED · the board has not been checked on load.</div>
+
+<p id="board-counts">Rows 4 · Aliases 0 · Ready 2</p>
+<label>Status <select id="status-filter"><option>All</option><option value="open">open (3)</option><option value="wip">wip (1)</option></select></label>
+<section><h2>A · AI 3.0 overlay</h2><p>Routing and records only: AGENTS.md router, MAP.md, ops, docs and the board. Upstream plugin content stays unchanged.</p><details id="ecn/1" data-status="wip" data-ready="true" data-target="ecn/1"><summary>ecn/1 · Lay the AI 3.0 overlay and MAP.md · wip · Worker dev orchestrator dec 3rd · Ready</summary><a data-link="task:ecn/1" href="#ecn/1">ecn/1</a><dl><dt>phase</dt><dd>A</dd><dt>acceptance</dt><dd>tools/repo.py check --offline --json has no exit-1 rule; tools/map-gen.py --check exits 0; the draft PR dev/ai3-ecn is open against gitlikenaruto/Everything-Claude-Needs main.</dd><dt>evidence</dt><dd>Draft PR from branch dev/ai3-ecn; commit message names the overlay.</dd><dt>needs</dt><dd>[]</dd></dl></details><details id="ecn/2" data-status="open" data-ready="false" data-target="ecn/2"><summary>ecn/2 · Restore upstream AGENTS.md and CLAUDE.md at the owner console (MAP.md-only ruling) · open · Worker owner console</summary><a data-link="task:ecn/2" href="#ecn/2">ecn/2</a><dl><dt>phase</dt><dd>A</dd><dt>acceptance</dt><dd>git checkout origin/main -- AGENTS.md CLAUDE.md run in the ai3-ecn worktree and committed; node scripts/ci/catalog.js --text exits 0 again.</dd><dt>evidence</dt><dd>Ruling dev orchestrator dec 3rd with ttn ai3 11: ECN is MAP.md-only. Until the restore, catalog.js fails with &#x27;AGENTS.md is missing the catalog summary line&#x27;. ops/project.json carries the vendored key, which awaits ttn ai3 11&#x27;s checker support.</dd><dt>needs</dt><dd>[
+  &quot;ecn/1&quot;
+]</dd></dl></details><details id="ecn/3" data-status="open" data-ready="false" data-target="ecn/3"><summary>ecn/3 · Bind the operator page URL for docs/owner.md · open · Worker unassigned</summary><a data-link="task:ecn/3" href="#ecn/3">ecn/3</a><dl><dt>phase</dt><dd>A</dd><dt>acceptance</dt><dd>TTN&#x27;s registry holds record_routes.operator for everything-claude-needs and docs/owner.md carries it in the generated one-link form.</dd><dt>evidence</dt><dd>docs/owner.md still holds the not-registered placeholder URL.</dd><dt>needs</dt><dd>[
+  &quot;ecn/1&quot;
+]</dd></dl></details></section>
+<section><h2>B · Fork upkeep</h2><p>Keeping the fork&#x27;s one adopted pack and its guard files current.</p><details id="ecn/4" data-status="open" data-ready="true" data-target="ecn/4"><summary>ecn/4 · Keep the React rule pack current with upstream · open · Worker unassigned · Ready</summary><a data-link="task:ecn/4" href="#ecn/4">ecn/4</a><dl><dt>phase</dt><dd>B</dd><dt>acceptance</dt><dd>The React rule pack (rules/react/ with skills/react-patterns, skills/react-testing and skills/react-performance) matches the audited upstream revision.</dd><dt>evidence</dt><dd></dd><dt>needs</dt><dd>[]</dd></dl></details></section>
+<script type="application/json" id="TRACKER">
+{
+"meta":{"title":"Everything Claude Needs board","project":"everything-claude-needs","goal":"Audited fork of affaan-m/ECC: only the React rule pack was taken. Rows here track the AI 3.0 overlay and the fork's own upkeep.","phases":{"A":{"label":"AI 3.0 overlay","why":"Routing and records only: AGENTS.md router, MAP.md, ops, docs and the board. Upstream plugin content stays unchanged.","needs":[]},"B":{"label":"Fork upkeep","why":"Keeping the fork's one adopted pack and its guard files current.","needs":[]}},"phase_order":["A","B"],"phase_gates":[],"derived":{"item_count":4,"canonical_count":4,"open_count":3,"alias_count":0,"status_counts":{"open":3,"wip":1,"review":0,"done":0,"parked":0,"dropped":0},"phase_counts":{"A":3,"B":1},"ready_count":2,"ready_ids":["ecn/1","ecn/4"],"island_fnv1a":"4f60dffe","source_sha256":"c477c28897da25494b6acb8235d9294cc8002652ec7d6235170ce0a2fe8c64eb","at":"2026-12-03T10:01:36+00:00"},"key_order":["id","status"]},
+"items":[
+{"id":"ecn/1","status":"wip","title":"Lay the AI 3.0 overlay and MAP.md","phase":"A","who":"dev orchestrator dec 3rd","acceptance":"tools/repo.py check --offline --json has no exit-1 rule; tools/map-gen.py --check exits 0; the draft PR dev/ai3-ecn is open against gitlikenaruto/Everything-Claude-Needs main.","evidence":"Draft PR from branch dev/ai3-ecn; commit message names the overlay.","needs":[]},
+{"id":"ecn/2","status":"open","title":"Restore upstream AGENTS.md and CLAUDE.md at the owner console (MAP.md-only ruling)","phase":"A","who":"owner console","acceptance":"git checkout origin/main -- AGENTS.md CLAUDE.md run in the ai3-ecn worktree and committed; node scripts/ci/catalog.js --text exits 0 again.","evidence":"Ruling dev orchestrator dec 3rd with ttn ai3 11: ECN is MAP.md-only. Until the restore, catalog.js fails with 'AGENTS.md is missing the catalog summary line'. ops/project.json carries the vendored key, which awaits ttn ai3 11's checker support.","needs":["ecn/1"]},
+{"id":"ecn/3","status":"open","title":"Bind the operator page URL for docs/owner.md","phase":"A","who":null,"acceptance":"TTN's registry holds record_routes.operator for everything-claude-needs and docs/owner.md carries it in the generated one-link form.","evidence":"docs/owner.md still holds the not-registered placeholder URL.","needs":["ecn/1"]},
+{"id":"ecn/4","status":"open","title":"Keep the React rule pack current with upstream","phase":"B","who":null,"acceptance":"The React rule pack (rules/react/ with skills/react-patterns, skills/react-testing and skills/react-performance) matches the audited upstream revision.","evidence":"","needs":[]}
+]
+}
+</script>
+<script>
+(() => {
+  const guard = document.getElementById("parse-guard");
+  try {
+    const raw = document.getElementById("TRACKER").textContent;
+    const {meta, items} = JSON.parse(raw);
+    const lines = raw.split("\n").map(line => line.trim())
+      .map(line => line.startsWith(",") ? line.slice(1) : line)
+      .filter(line => line.startsWith('{"id":"'))
+      .map(line => line.endsWith(",") ? line.slice(0, -1) : line);
+    const text = lines.join("\n");
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) {
+      hash = Math.imul(hash ^ (text.charCodeAt(i) & 255), 0x01000193) >>> 0;
+    }
+    const live = items.filter(r => !(r.same_as && r.same_as.length));
+    const actual = {item_count: items.length, open_count: live.filter(r => r.status === "open").length,
+                    alias_count: items.length - live.length, island_fnv1a: hash.toString(16).padStart(8, "0")};
+    const errors = [];
+    if (items.length !== lines.length) errors.push("physical rows " + lines.length + ", items " + items.length);
+    for (const [key, value] of Object.entries(actual)) {
+      if (meta.derived[key] !== value) errors.push(key + " says " + meta.derived[key] + ", observed " + value);
+    }
+    const byId = new Map(items.map(r => [r.id, r]));
+    const terminal = new Set(["done", "parked", "dropped"]);
+    const locked = new Set((meta.phase_gates || []).filter(([from]) =>
+      live.some(r => r.phase === from && !terminal.has(r.status))).map(([,to]) => to));
+    const ready = live.filter(r => ["open", "wip", "review"].includes(r.status) && !r.blocked_by_ext &&
+      !locked.has(r.phase) && (r.needs || []).every(n =>
+        n.startsWith("?") || terminal.has((byId.get(n) || {}).status))).map(r => r.id);
+    if (JSON.stringify(ready) !== JSON.stringify(meta.derived.ready_ids)) errors.push("ready IDs differ");
+    guard.textContent = errors.length ? "STALE · " + errors.join(" | ") : "Verified · " + actual.island_fnv1a;
+    const filter = document.getElementById("status-filter");
+    function applyFilter() {
+      for (const row of document.querySelectorAll("details[data-status]")) {
+        row.hidden = filter.selectedIndex !== 0 && row.dataset.status !== filter.value;
+      }
+    }
+    filter.addEventListener("change", applyFilter);
+    function openTask() {
+      const row = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+      if (!row || !row.dataset.target) return;
+      const target = document.getElementById(row.dataset.target);
+      if (target) {
+        filter.selectedIndex = 0;
+        applyFilter();
+        target.open = true;
+        if (target !== row) location.replace("#" + encodeURIComponent(target.id));
+        target.scrollIntoView();
+      }
+    }
+    window.addEventListener("hashchange", openTask);
+    if (location.hash) openTask();
+  } catch (error) {
+    guard.textContent = "UNVERIFIED · " + error.message;
+  }
+})();
+</script></body></html>
