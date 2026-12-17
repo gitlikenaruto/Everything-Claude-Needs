@@ -101,6 +101,7 @@
   "docs/drafts",
   "research"
  ],
+ "rule_purposes": {"docs/rules/index.md": "Shared rules for every repo: the pinned baseline index in ops/standard/BASELINE.md"},
  "purposes": {
   ".agents": "Codex and Agents-standard plugin and skill mirror of the ECC skills",
   ".agents/plugins": "Marketplace manifest that points the Agents-standard plugin loader at plugins/ecc",
