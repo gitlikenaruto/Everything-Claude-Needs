@@ -1,4 +1,5 @@
 {
+  "runner": {"none": "nothing on this PC starts queued jobs from this repository; scripts/orchestrate-codex-worker.sh is a library script that is not installed"},
   "project_id": "everything-claude-needs",
   "display_name": "Everything Claude Needs",
   "purpose": "Everything Claude Needs is gitlikenaruto's audited fork of affaan-m/ECC (Everything Claude Code, a Claude Code plugin), not adopted wholesale: only its React rule pack was taken.",
