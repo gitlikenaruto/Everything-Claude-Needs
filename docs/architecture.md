@@ -44,6 +44,7 @@ for Rust. Upstream packages the plugin for npm (`package.json` "files") and as a
 
 ## Security of this fork
 
+- **Protected:** secret values, the private owner state in `/.ops-local/` (ignored), and whatever upstream code, hooks or workflows can reach when they are run.
 - **Access:** anyone can read; changes go through pull requests to our own `main`, never to upstream.
 - **Controls:** `security-scan.yml` (gitleaks, `.gitleaks.toml`) and `repo-guards.yml` run on pull requests and pushes to `main`.
 - **Secrets:** none are kept in the repo; locations only, in [security/locations.md](security/locations.md).
